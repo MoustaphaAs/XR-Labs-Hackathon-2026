@@ -82,6 +82,19 @@ A step that cannot be met times out with a warning (for example no trackers -> b
 - [ ] Incident training with real gestures: each exercise lost once and cleared once.
 - [ ] Turn your whole body 90 degrees with arms down: the first-person feet and body turn with you; turning only your head does not.
 
+## Update 3 checks
+
+- [ ] Raise one arm with the hand outside the headset cameras, fingers untracked, head turned: banner GENERAL STOP; every road stops; the banner says ALL APPROACHES STOPPED only once they have.
+- [ ] Look down: only sleeves, arms, hands and fingers; no torso, legs or head. Shoulder end of the sleeve visible only when looking at your shoulder.
+- [ ] Turn 45, 90, 180, 270, 360 degrees with arms relaxed: Rotation check page shows both wrists OK; virtual arms never cross. Look sideways: torso unchanged.
+- [ ] Hand pose check: open, fist, one finger, two fingers recognized on each hand; one-finger point never reads as two.
+- [ ] Point at a waiting car (SELECTED / WAITING FOR COMMAND), open the hand and beckon: only that car goes; the next stops at the line.
+- [ ] Whistle: one sound per hand-to-mouth gesture, audible over rain and the siren; holding the hand there does not repeat.
+- [ ] Fog: nearby cars clear, distant ones fade; menus readable; spectator view still shows traffic.
+- [ ] Ambulance countdown readable from the centre and changing colour; disappears after it passes.
+- [ ] Hold everyone with a general stop for 5 s: horns, warning, restless car, then the WASTED screen; the view never moves by itself; hand ray and pinch work on the result screen.
+- [ ] Car close-ups: separate glass, tyres, rims, lamps, grille; different paint finishes.
+
 ## Bare hands versus trackers mounted
 
 Run the same 10 points and pinches twice and fill in:

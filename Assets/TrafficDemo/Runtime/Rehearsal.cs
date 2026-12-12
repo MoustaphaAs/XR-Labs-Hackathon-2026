@@ -38,6 +38,7 @@ namespace TrafficDemo
         public int LeftJointsValid, RightJointsValid; public float LeftHandAgeMs, RightHandAgeMs; public int LeftHandDrops, RightHandDrops;
         public float CameraHeadOffsetM;   // rig camera vs head pose: must stay ~0 (a pose applied twice would show here)
         public string Runtime;            // loader, runtime, extensions
+        public string LeftTrackerName, RightTrackerName; // device identities fixed at calibration
     }
 
     public enum SynthArm { Down, Up, Side, Reach, Point, Beckon, Scratch, Whistle, Palm }

@@ -185,3 +185,62 @@ From `Logs/TrafficDemo/xr_config_android.txt` and the installed VIVE OpenXR 2.5.
 | Player: IL2CPP, ARM64, min API 29, Linear colour | set | |
 
 Note: the project's **Active Input Handling** was changed to "Input System Package (New)" outside this work; desktop keys and mouse now go through `DeskInput`, which works with either setting.
+
+## Update 3 (vehicle looks, general stop, distraction schedule, whistle, fog, emergency countdown, arms-only body, rotation, fingers, inaction)
+
+* **Vehicle looks** (`VehicleLibrary`, built by `VehicleLookBuilder`, menu XR Labs > Road Police > Build Vehicle Looks and every scene
+  build). The supplied FBX files contain no textures (the Golf's only material was a UV-checker placeholder; the Van's texture
+  slots are empty), and there is no supplied sedan, truck or ambulance model. Each supplied mesh is split into parts and saved under
+  `Models/Generated/<model>/` (the FBX files are not modified): Van and Land Cruiser by their own material slots and mesh names,
+  the single Golf body mesh by geometry (wheels around the axles, glass above the belt line, headlamps / grille / tail lamps on the
+  front and rear faces, lower trim). Every part has its own saved Standard material in `Materials/Vehicles/`: eight paint finishes
+  (metallic silver, pearl white, midnight black, dark blue, red, grey, dark green, champagne), tinted glass (transparent), tyres,
+  metallic rims, chrome, black trim, a mesh grille texture, emissive headlamps / tail lamps / indicators, interior, underbody,
+  plate. Paint is picked per trip at spawn (seeded by run and trip id, weighted per type) and kept by that vehicle. The sedan, 12 m
+  truck and ambulance (the kit's generated bodies) use the same library materials through `VehicleView.PartMaterial`. A realtime
+  reflection probe, rendered once at start, gives metallic paint and chrome something to reflect. No manufacturer badges are added:
+  none were supplied. Check renders: `Logs/TrafficDemo/photos/vehicle_parts.png` (part colours) and the `u3_*` captures.
+* **General stop:** a hand more than 15 cm above the headset (8 cm to stay) is a raised arm from the wrist tracker alone: no finger
+  tracking, no elbow extension, no head direction needed. Highest priority as before; it clears any selection and pending release.
+  A fresh general stop alerts every distracted driver (`AlertAll`); it never grants movement. Vehicles past their point of no
+  return finish crossing; everyone else stops before the crossing; new spawns see the standing order. The banner says
+  `GENERAL STOP — ALL APPROACHES STOPPED` only when nothing within 40 m of a line is still braking or clearing, otherwise
+  `STOPPING: n braking · m clearing`.
+* **Distraction schedule** (`SpawnScheduler`): exactly one distracted driver in every group of ten ordinary spawns, at a random
+  slot, and only on an approach with no approaching vehicle (it always leads its queue); if no approach is empty the spawn waits
+  0.5 s and is not counted. Ambulances and scripted vehicles are not counted. Easy (and the first minute of Endless) stays fully
+  compliant, as specified earlier. *Supersedes* the independent per-spawn probability.
+* **Whistle sound:** `Audio/Whistle.wav` (original synthesis: ~3.1 kHz pea whistle with a 26 Hz trill, 0.45 s). One sound per
+  recognized whistle order (the recognizer re-arms only after the hand leaves the mouth) plus a 0.8 s cooldown; 2D source on the
+  head, `GameDirector.whistleVolume`.
+* **Fog:** `RoadFx.fogDensity` 0.045 (exp-squared: ~85 % clear at 10 m, ~40 % at 35 m, < 2 % at 70 m); smooth transition; lamps
+  three times brighter in fog (twice in rain and snow); the spectator camera renders the same fog at 60 % density (`FogScale`) so the
+  jury still sees the traffic from its distant viewpoints.
+* **Emergency countdown:** `EmergencyBadge` above every blocked ambulance (and the training ambulance): icon, `EMERGENCY`, seconds
+  left and a shrinking ring; green 5-3 s, yellow 3-2 s, orange 2-1 s, flashing red 1-0 s; faces the active camera, scales with distance;
+  shown only while the vehicle's own `BlockedClock` runs (the HUD reads the same clock). No emergency convoys exist in the game.
+* **Arms-only first person:** `OfficerAvatar.armsOnly` keeps, on the skin and shirt meshes, only triangles skinned to arm, hand and
+  finger bones (sleeves and all fingers), and disables every other mesh; the full skeleton stays for the IK. The spectator body and
+  the tutorial ghost stay complete. Known limit: the sleeve ends at the top of the upper arm (visible only when looking at your
+  own shoulder).
+* **Rotation fix:** the torso heading used to update only after 0.6 s of stillness and rejected any new heading more than 135 deg from
+  the last one, so after turning around it stayed on the old direction and the shoulders ended up on the wrong sides (crossed
+  arms). Now: every recognizer step follows the wrist baseline (left -> right tracker identities fixed at calibration, never world X)
+  when it moves less than 25 deg, and accepts a larger change only when the headset agrees within 50 deg (recovery after an arm pose
+  or tracking loss); crossed wrists (baseline opposite to the head) are rejected. Pointing, palm stops, one-arm poses and one-sided
+  reaches hold the heading. The traffic axis still changes only from a heading held steady for 0.6 s, so a turn in progress never
+  toggles roads. The avatar rotates its whole hidden body to that heading before arm IK; the XR origin and camera are never rotated.
+* **Fingers:** `HandPoseClassifier` per hand: each finger's state from the sum of its three measured flexion angles (all 26 joints)
+  with hysteresis (extended <= 44 deg, stays to 70; curled >= 120, stays to 100), per-finger extension and confidence, and a
+  three-frame confirmation. Poses: point (index only; the thumb never counts), two, open, palm, fist, other. Missing joints are
+  never a pose; with only the ten named joints the earlier tip-distance test applies.
+* **Point and release:** unchanged state machine, now visible: `● SELECTED / WAITING FOR COMMAND`; only the selected trip id can
+  be released; the beckon uses the open hand and the wrist trajectory; the next car advances to the line and waits.
+* **Officer inaction** (`GameSession.TickInaction`, scored modes and incident 4): starts when a general stop holds a waiting ordinary
+  vehicle, every vehicle within 40 m of its line has stopped and nothing is committed in the junction; keeps running while the stop
+  holds someone (re-raising the arm does not reset it); a directional order, a beckon release or an emergency release ends the stop
+  and resets it; not in menus, pause, calibration, tutorial, sponsor demo, tracking loss or the get-ready phase. Horns at 2 s,
+  more at 3 s plus the warning, restless lead car and urgent countdown at 4 s; at 5.00 s the lead car charges toward the officer
+  (controlled animation; the camera never moves), impact sound, dark fade, and the WASTED screen with reason, advice, cleared
+  vehicles, score, survival time and difficulty (Retry, Main menu, Practise this scenario). *Supersedes* the 15 s gridlock loss for
+  general stops (gridlock still applies to directional holds).

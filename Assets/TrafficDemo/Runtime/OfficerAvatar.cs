@@ -12,6 +12,9 @@ namespace TrafficDemo
         public enum RigKind { CCBase, Mixamo }
         public RigKind rig = RigKind.CCBase;
         public bool firstPerson;              // body under the headset camera (head geometry hidden by the scene builder)
+        [Tooltip("First person: show only arms, hands, fingers and sleeves; the rest of the rig stays for the IK but is not drawn.")]
+        public bool armsOnly;
+        public int ArmTriangles { get; private set; }
         [Tooltip("Scale so the model's shoulders sit at the calibrated eye height minus the shoulder drop.")]
         public bool autoScale = true;
         [Tooltip("Stretch the model's arm bones to the calibrated arm length (0.85 .. 1.2), so hands meet the real hands.")]
@@ -48,7 +51,44 @@ namespace TrafficDemo
 
         Transform Find(string n) { foreach (var t in GetComponentsInChildren<Transform>(true)) if (t.name == n) return t; return null; }
 
-        void Awake() => Bind();
+        // The arms-only meshes are made and saved by the scene builder (the source meshes are not CPU-readable at run time).
+        void Awake() { Bind(); if (armsOnly) ArmTriangles = CountTriangles(gameObject); }
+        public static int CountTriangles(GameObject root)
+        {
+            int n = 0;
+            foreach (var r in root.GetComponentsInChildren<SkinnedMeshRenderer>(true)) if (r.enabled && r.sharedMesh) for (int s = 0; s < r.sharedMesh.subMeshCount; s++) n += (int)r.sharedMesh.GetIndexCount(s) / 3;
+            return n;
+        }
+
+        public static bool IsArmBone(string n) => (n.Contains("_L_") || n.Contains("_R_") || n.Contains("Left") || n.Contains("Right"))
+            && (n.Contains("Upperarm") || n.Contains("UpperArm") || n.Contains("Forearm") || n.Contains("ForeArm") || n.Contains("Elbow") || n.Contains("Hand")
+                || n.Contains("Thumb") || n.Contains("Index") || n.Contains("Mid") || n.Contains("Ring") || n.Contains("Pinky"));
+        // Skin and shirt keep only triangles whose three vertices are mainly skinned to arm, hand or finger bones (sleeves included);
+        // every other mesh (head, hair, eyes, vest, trousers, boots) is not drawn. Bones and skinning stay untouched for the IK.
+        public static int FilterArmsOnly(GameObject root, System.Func<Mesh, Mesh> save = null)
+        {
+            int kept = 0;
+            foreach (var smr in root.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+            {
+                var mesh = smr.sharedMesh; string n = smr.name;
+                bool candidate = n == "CC_Base_Body" || n.StartsWith("Bezier") || n.Contains("Shirt") || n.Contains("mixamorig") || n.Contains("Body_") || n == "Body";
+                if (!candidate || mesh == null) { smr.enabled = false; continue; }
+                var bones = smr.bones; var bw = mesh.boneWeights;
+                if (bw.Length != mesh.vertexCount) { smr.enabled = false; continue; }
+                var arm = new bool[bones.Length]; for (int i = 0; i < bones.Length; i++) arm[i] = bones[i] && IsArmBone(bones[i].name);
+                bool A(int v) { int b = bw[v].boneIndex0; return b >= 0 && b < arm.Length && arm[b]; }
+                var copy = Instantiate(mesh); copy.name = mesh.name + "_arms"; int total = 0;
+                for (int s = 0; s < mesh.subMeshCount; s++)
+                {
+                    var tri = mesh.GetTriangles(s); var keep = new System.Collections.Generic.List<int>(tri.Length / 4);
+                    for (int i = 0; i < tri.Length; i += 3) if (A(tri[i]) && A(tri[i + 1]) && A(tri[i + 2])) { keep.Add(tri[i]); keep.Add(tri[i + 1]); keep.Add(tri[i + 2]); }
+                    copy.SetTriangles(keep, s, false); total += keep.Count / 3;
+                }
+                if (total == 0) { smr.enabled = false; if (Application.isPlaying) Destroy(copy); else DestroyImmediate(copy); continue; }
+                smr.sharedMesh = save != null ? save(copy) : copy; smr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.On; kept += total;
+            }
+            return kept;
+        }
 
         public void Bind()
         {

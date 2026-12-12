@@ -57,6 +57,8 @@ Rehearsal keys move a synthetic officer. Orders still come from the gesture reco
 | J | Endless / Timer: send an ambulance now (also in the pause menu) |
 | Y | next weather (Sunny, Cloudy, Fog, Rain, Snow; also in the main, incident and pause menus) |
 
+Tracking test page: **Rotation check** (torso vs head, each wrist on its own side) and **Hand pose check** (open, fist, one finger, two fingers, with a live per-finger table).
+
 ## Incident training (main menu > Incident training)
 
 Three replayable exercises in the real city; Retry or Main menu on the result screen. Each starts with a 3-second GET READY: the vehicles hold still, your gestures already count (from time zero), and no blocked time accumulates.
@@ -65,6 +67,7 @@ Three replayable exercises in the real city; Retry or Main menu on the result sc
 |---|---|---|
 | 1 Distracted driver | do nothing: the blue car missed your earlier stop and hits the crossing truck | within about 2 s: `W` whistle, `2` arm up again, or `G` palm stop at the blue car |
 | 2 Early release | `P` then `K` (point at the blue car, beckon) right away, during GET READY, while the truck is still in the crossing | wait until the truck's rear has cleared (about 11 s after GET READY), then `P`, `K` |
+| 4 Officer inaction | do nothing for 5 s after GET READY (everyone is held by a general stop) | `3` (open a road) or `P` + `K` (wave one car through) within 5 s |
 | 3 Emergency priority | leave the ambulance stopped for 5.00 s (the HUD counts the blocked time and the time left) | `2` (stop the other road), then `P` at the ambulance and `K`; or `3`/`B` so its road is open and the crossing road stopped |
 
 ## Test plan on the desktop

@@ -93,14 +93,15 @@ namespace TrafficDemo.Tests
         [Test] public void DistractedDriver_MissesTheStop_UntilWhistled_ThenStopsBeforeTheLine()
         {
             var d = P.Sim.Spawn(Approach.North, VehicleProfile.Car(4.25f), 0, 5f, -1f, distracted: true);
-            GeneralStop();
+            // Update 3: a fresh GENERAL stop alerts every driver, so the missed order here is a directional stop of the north road.
+            P.Control.Apply(Order.Of(OrderKind.Directional, "test", Axis.NorthSouth), P.Sim.Time, P.Sim); Run(0.1f);
             Assert.IsTrue(Ev("missed_stop", d.Id), "distracted driver should miss the stop");
             Assert.IsTrue(d.RunningStop);
             P.Synth.Right = SynthArm.Whistle; Run(0.5f); P.Synth.Right = SynthArm.Down; Run(0.3f);
             Assert.IsTrue(accepted.Any(o => o.Kind == OrderKind.Whistle), "whistle order");
             Assert.IsTrue(Ev("alerted", d.Id));
             Assert.IsFalse(d.Distracted);
-            Assert.AreEqual(PolicyMode.GeneralStop, P.Control.Policy.Mode, "whistle never changes the lane order");
+            Assert.AreEqual(PolicyMode.Directional, P.Control.Policy.Mode, "whistle never changes the lane order");
             Run(12f);
             Assert.IsTrue(d.Waiting && d.Phase == VehiclePhase.Approaching, d.WhyWaiting);
         }
@@ -192,7 +193,8 @@ namespace TrafficDemo.Tests
         {
             G.Start(GameMode.Timed, Difficulty.Easy, P.Sim);
             var v = P.Sim.Spawn(Approach.North, 0, 4.25f, 50f);
-            GeneralStop();
+            // Update 3: a general stop now ends the run after 5 s of officer inaction; a directional hold still tests the gridlock rule.
+            P.Control.Apply(Order.Of(OrderKind.Directional, "test", Axis.NorthSouth), P.Sim.Time, P.Sim);
             float firstWarn = -1;
             for (int i = 0; i < 1500 && G.State == GameState.Playing; i++) { Run(Dt); if (firstWarn < 0 && G.WarningKey == "warn_gridlock") firstWarn = (float)P.Sim.Time; }
             Assert.AreEqual("end_gridlock", G.EndKey);

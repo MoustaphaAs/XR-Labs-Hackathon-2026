@@ -303,6 +303,20 @@ namespace TrafficDemo
 
         public Vehicle Find(string id) { foreach (var v in Vehicles) if (v.Id == id) return v; return null; }
 
+        // Honest stop status for the general-stop banner: vehicles within range of their line that are still braking, the ones that
+        // will clear the junction (committed or past the point of no return), and the ones already stopped.
+        public void StopStatus(float range, out int braking, out int clearing, out int stopped)
+        {
+            braking = clearing = stopped = 0;
+            foreach (var v in Vehicles)
+            {
+                if (v.External && v.Phase == VehiclePhase.Cleared) continue;
+                if (v.Phase == VehiclePhase.Entered) { clearing++; continue; }
+                if (v.Phase != VehiclePhase.Approaching || DistToStopLine(v) > range) continue;
+                if (v.NoReturn || v.RunningStop) clearing++; else if (v.Waiting || v.Speed < 0.1f) stopped++; else braking++;
+            }
+        }
+
         bool PathOccupiedAgainst(Vehicle me)
         {
             float myGap = BoxEntryS - me.S;
@@ -371,6 +385,9 @@ namespace TrafficDemo
             bool oStopped = o.Perceived.StateFor(o.From, o.Id) == ApproachState.Stop && !o.NoReturn && !o.RunningStop;
             if (oStopped) return null;
             if (o.Turn == RI.Turn.Left) return o.From < v.From && (o.Waiting || o.Speed > 0.5f) ? "opposing left turn goes first" : null;
+            // an oncoming car that is itself standing (giving way to its right) does not hold the left turner: priority to the right
+            // decides, so three cars can never wait on each other in a circle
+            if (o.Waiting && o.Speed < 0.5f) return null;
             return "yield to oncoming traffic";
         }
 
@@ -626,6 +643,11 @@ namespace TrafficDemo
                     Log(t, "palm_stop", v.Id, $"src={o.Source}"); break;
                 }
                 case OrderKind.GeneralStop:
+                {
+                    // A fresh raised arm is seen by every driver, distracted ones included (they still stop, never go).
+                    int alerted = sim != null ? sim.AlertAll("general stop") : 0;
+                    if (alerted > 0) Log(t, "general_stop_alert", null, $"alerted={alerted}");
+                }
                     ClearSelection(t, "superseded by general stop");
                     SetPolicy(PolicyMode.GeneralStop, Policy.StopAxis, null, t, o.Source); break; // drops pending release
                 case OrderKind.Directional:

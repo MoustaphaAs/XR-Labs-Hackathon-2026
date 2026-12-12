@@ -61,6 +61,8 @@ namespace TrafficDemo
         public bool fullColour = true;        // the current design: real colours everywhere (false = the earlier grey style)
         public Material monoMaterial, glowMaterial;
         public Material paintTemplate;        // lit colour template for generated vehicles, lamps and debris (expansion VehicleView)
+        public VehicleLibrary vehicleLibrary; // part-split meshes and saved part / paint materials (Config/VehicleLibrary.asset)
+        Material rtHeadlight, rtTaillight, rtIndicator; float headlightBoost = 1f;
         public GameObject truckPrefab;
         public event System.Action<float> SimStepped;   // once per active simulation step (incident training advances here)
         RI.ImpactBlocks impact; int collisionsShown;
@@ -81,10 +83,16 @@ namespace TrafficDemo
             if (spectatorCamera && !spectatorCamera.GetComponent<SpectatorView>()) spectatorCamera.gameObject.AddComponent<SpectatorView>().officer = officer;
             BuildStaticVisuals();
             var fx = new GameObject("Impact pool"); impact = fx.AddComponent<RI.ImpactBlocks>();
+            if (vehicleLibrary)
+            {
+                // runtime copies of the lamp materials: weather can brighten them without touching the saved assets
+                rtHeadlight = new Material(vehicleLibrary.headlight); rtTaillight = new Material(vehicleLibrary.taillight); rtIndicator = new Material(vehicleLibrary.indicator);
+                RI.VehicleView.PartMaterial = GeneratedPart;
+            }
             ResetDemo();
         }
 
-        void OnDestroy() => CloseLogs();
+        void OnDestroy() { CloseLogs(); if (RI.VehicleView.PartMaterial == (System.Func<RI.VehicleView, string, bool, Color, Material>)GeneratedPart) RI.VehicleView.PartMaterial = null; }
         public void CloseLogs() { log?.Dispose(); log = null; diag?.Dispose(); diag = null; }
         void OnApplicationPause(bool p) { if (p) log?.Flush(); }
 
@@ -92,7 +100,8 @@ namespace TrafficDemo
         public void ResetDemo(bool stage)
         {
             if (impact) impact.ResetFx();
-            foreach (var v in views.Values) { if (v.view) v.view.StopSounds(); Destroy(v.root); }
+            chargeId = null; inactionStage = 0;
+            foreach (var v in views.Values) { if (v.view) v.view.StopSounds(); if (v.badge) Destroy(v.badge.gameObject); Destroy(v.root); }
             views.Clear(); collisionsShown = 0;
             var keepYaw = Pipeline != null ? Synth.BodyYaw : 0f;
             Pipeline = new DemoPipeline(sim, gestures, Pipeline?.Recognizer.Cal);
@@ -298,7 +307,25 @@ namespace TrafficDemo
         public void PointAt(Vehicle target) { Pipeline.PointAt(target); note = "point at " + target.Id; }
 
         // ---------------- visuals ----------------
-        sealed class CarView { public GameObject root; public TextMesh label; public Renderer roof; public LineRenderer outline; public float length; public Renderer[] brake; public Transform plate; public bool lastBrake; public RI.VehicleView view; public float lastSpeed; public float height; }
+        sealed class CarView { public GameObject root; public TextMesh label; public Renderer roof; public LineRenderer outline; public float length; public Renderer[] brake; public Transform plate; public bool lastBrake; public RI.VehicleView view; public float lastSpeed; public float height; public EmergencyBadge badge; }
+        // GENERAL STOP banner second part: only "all stopped" once nothing near the lines is still braking or clearing.
+        public string GeneralStopStatus()
+        {
+            Sim.StopStatus(Session != null ? Session.Rules.inactionRelevantRange : 40f, out int braking, out int clearing, out _);
+            return braking == 0 && clearing == 0 ? Loc.T("order_all_stopped") : Loc.T("order_stopping", braking, clearing);
+        }
+        // Officer inaction presentation: horns from 2 s, more from 3 s, the lead car restless from 4 s; at the end it charges the officer.
+        int inactionStage; string chargeId; float chargeT; Vector3 chargeFrom, chargeTo; Quaternion chargeRot;
+        public bool Charging => chargeId != null;
+        public void StartCharge(string id)
+        {
+            var v = id != null ? Sim.Find(id) : null; if (v == null) return;
+            chargeId = id; chargeT = 0; chargeFrom = Sim.CenterPosition(v);
+            Vector3 travel = Compass.TravelDir(v.From); chargeTo = officer ? officer.position - travel * 2.4f : -travel * 2.4f; chargeTo.y = 0;
+            chargeRot = Quaternion.LookRotation(travel);
+            if (views.TryGetValue(id, out var cv) && cv.view) cv.view.Horn(id.GetHashCode() + 3, Sim.Time + 100);
+        }
+        public void StopCharge() { chargeId = null; }
         readonly Dictionary<string, Material> monoCache = new Dictionary<string, Material>();
         public Material Mono(float gray, float emission = 0f)
         {
@@ -323,6 +350,50 @@ namespace TrafficDemo
         static readonly Color[] Paints = { new Color(0.75f, 0.08f, 0.08f), new Color(0.10f, 0.28f, 0.72f), new Color(0.92f, 0.92f, 0.90f), new Color(0.62f, 0.64f, 0.67f),
                                            new Color(0.08f, 0.08f, 0.09f), new Color(0.10f, 0.36f, 0.20f), new Color(0.95f, 0.62f, 0.10f), new Color(0.35f, 0.18f, 0.12f) };
         static Color PaintFor(string id) { int h = 17; foreach (char ch in id) h = h * 31 + ch; return Paints[(h & int.MaxValue) % Paints.Length]; }
+
+        // Paint finish per trip: random at spawn (seeded by the run and the trip id), weighted to what each type usually wears.
+        static readonly int[][] PaintChoices =
+        {
+            new[] { 0, 1, 2, 3, 4, 5, 6, 7 },        // hatchback / sedan: all eight
+            new[] { 1, 1, 1, 0, 0, 5, 2, 3 },        // van: mostly white and silver
+            new[] { 2, 2, 1, 0, 6, 7, 5, 3 },        // SUV: black, white, silver, green, champagne
+        };
+        public int PaintIndex(Vehicle v)
+        {
+            int h = seed * 7919 + 17; foreach (char ch in v.Id) h = h * 31 + ch; h &= int.MaxValue;
+            var set = v.Kind == RI.VehicleClass.Van || v.Model == 1 ? PaintChoices[1] : v.Kind == RI.VehicleClass.SUV || v.Model == 2 ? PaintChoices[2] : PaintChoices[0];
+            return set[h % set.Length];
+        }
+        public Material PaintOf(Vehicle v) => vehicleLibrary && vehicleLibrary.paints.Length > 0 ? vehicleLibrary.paints[PaintIndex(v) % vehicleLibrary.paints.Length] : null;
+        Material ResolvePart(VehiclePart p, Material paint) => p switch
+        {
+            VehiclePart.Headlight => rtHeadlight, VehiclePart.Taillight => rtTaillight, VehiclePart.Indicator => rtIndicator, _ => vehicleLibrary.Part(p, paint)
+        };
+        // Parts of the expansion's generated bodies (sedan, 12 m truck, ambulance) mapped to the same library materials.
+        Material GeneratedPart(RI.VehicleView view, string label, bool isPaint, Color c)
+        {
+            if (!vehicleLibrary) return null;
+            if (isPaint) return view.paintMaterial;
+            switch (label)
+            {
+                case "Wheel": case "Tyre": return vehicleLibrary.tyre;
+                case "Hub": return vehicleLibrary.rim;
+                case "Glass": case "Windows": return vehicleLibrary.glass;
+                case "Headlamp": return rtHeadlight;
+                case "Tail": return rtTaillight;
+                case "Chassis": return vehicleLibrary.trim;
+                case "Indicator": return rtIndicator;
+                case "Box": return view.kind == RI.VehicleClass.BoxTruck ? vehicleLibrary.paints[1] : null; // white cargo box
+                default: return null; // stripes, medical symbols, blue lamps keep the kit's colours
+            }
+        }
+        // Fog and rain: lamps glow brighter so approaching vehicles stand out.
+        public void SetLampBoost(float k)
+        {
+            headlightBoost = k; if (!vehicleLibrary || !rtHeadlight) return;
+            rtHeadlight.SetColor("_EmissionColor", vehicleLibrary.headlight.GetColor("_EmissionColor") * k);
+            rtTaillight.SetColor("_EmissionColor", vehicleLibrary.taillight.GetColor("_EmissionColor") * Mathf.Lerp(1f, k, 0.6f));
+        }
 
         Material Mat(Color c) { var m = baseMaterial ? new Material(baseMaterial) : new Material(Shader.Find("Standard")); m.color = c; return m; }
         LineRenderer Line(Transform parent, Color c, float w)
@@ -382,8 +453,12 @@ namespace TrafficDemo
                 body = Instantiate(carModels[v.Model]);
                 foreach (var c in body.GetComponentsInChildren<Collider>()) Destroy(c);
                 NormalizeModel(body, v.Length, v.Model < modelYawOffsets.Length ? modelYawOffsets[v.Model] : 0);
-                var tint = fullColour ? Col(paint) : monochrome ? Mono(ModelGray[v.Model % ModelGray.Length]) : Mat(ModelTints[v.Model % ModelTints.Length]); // imported models have no textures: paint colour
-                foreach (var r in body.GetComponentsInChildren<Renderer>()) r.sharedMaterials = Enumerable.Repeat(tint, r.sharedMaterials.Length).ToArray();
+                if (fullColour && vehicleLibrary && vehicleLibrary.Apply(body, v.Model, PaintOf(v), ResolvePart) > 0) { } // part-split meshes, one material per part
+                else
+                {
+                    var tint = fullColour ? Col(paint) : monochrome ? Mono(ModelGray[v.Model % ModelGray.Length]) : Mat(ModelTints[v.Model % ModelTints.Length]);
+                    foreach (var r in body.GetComponentsInChildren<Renderer>()) r.sharedMaterials = Enumerable.Repeat(tint, r.sharedMaterials.Length).ToArray();
+                }
             }
             else if (v.Truck && truckPrefab)
             {
@@ -398,6 +473,8 @@ namespace TrafficDemo
                 // the sedan, the 12 m truck and the ambulance (and any car without a model)
                 var vgo = new GameObject("Vehicle view"); vgo.transform.SetParent(cv.root.transform, false);
                 cv.view = vgo.AddComponent<RI.VehicleView>(); cv.view.litTemplate = paintTemplate;
+                cv.view.paintMaterial = v.Emergency ? null : PaintOf(v); // ambulances keep their yellow
+                if (cv.view.paintMaterial && cv.view.paintMaterial.HasProperty("_Color")) paint = cv.view.paintMaterial.color;
                 cv.view.Build(kind, paint, body == null);
             }
             var roof = GameObject.CreatePrimitive(PrimitiveType.Sphere); Destroy(roof.GetComponent<Collider>());
@@ -458,6 +535,23 @@ namespace TrafficDemo
             {
                 if (!views.TryGetValue(v.Id, out var cv)) views[v.Id] = cv = MakeCar(v);
                 cv.root.transform.SetPositionAndRotation(Sim.CenterPosition(v), Quaternion.Euler(0f, Sim.YawOf(v), 0f)); // route tangent: curves through turns
+                if (v.Id == chargeId)
+                {   // controlled, non-graphic charge toward the officer (the camera is never moved)
+                    chargeT += Time.unscaledDeltaTime; float u = Mathf.SmoothStep(0, 1, Mathf.Clamp01(chargeT / 1.1f));
+                    cv.root.transform.SetPositionAndRotation(Vector3.Lerp(chargeFrom, chargeTo, u) + Vector3.up * 0.04f * Mathf.Sin(chargeT * 40f) * (1 - u), chargeRot);
+                }
+                else if (Session != null && Session.InactionRunning && v.Id == Session.InactionLeaderId && Session.InactionSeconds >= 4.0)
+                    cv.root.transform.position += cv.root.transform.right * 0.05f * Mathf.Sin(Time.time * 31f) + Vector3.up * 0.03f * Mathf.Abs(Mathf.Sin(Time.time * 23f)); // restless
+                if (v.Emergency && v.Clock != null)
+                {
+                    if (v.Phase == VehiclePhase.Approaching && v.Clock.Seconds > 0)
+                    {
+                        if (!cv.badge) cv.badge = EmergencyBadge.Create(font, lineMaterial ? lineMaterial : new Material(Shader.Find("Sprites/Default")));
+                        Camera bc = spectatorCamera && spectatorCamera.enabled ? spectatorCamera : rigCamera;
+                        cv.badge.Show(cv.root.transform.position + Vector3.up * (cv.height + 2.4f), v.Clock.Seconds, RI.BlockedClock.Limit, bc);
+                    }
+                    else if (cv.badge) cv.badge.Hide();
+                }
                 if (cv.view)
                 {
                     cv.view.PauseSound(Paused);
@@ -479,7 +573,17 @@ namespace TrafficDemo
                 if (spectatorCamera && spectatorCamera.enabled) cv.label.transform.rotation = Quaternion.LookRotation(cv.label.transform.position - spectatorCamera.transform.position);
                 else if (rigCamera) cv.label.transform.rotation = Quaternion.LookRotation(cv.label.transform.position - rigCamera.transform.position);
             }
-            foreach (var id in views.Keys.ToList()) if (Sim.Find(id) == null) { if (views[id].view) views[id].view.StopSounds(); Destroy(views[id].root); views.Remove(id); }
+            foreach (var id in views.Keys.ToList()) if (Sim.Find(id) == null) { if (views[id].view) views[id].view.StopSounds(); if (views[id].badge) Destroy(views[id].badge.gameObject); Destroy(views[id].root); views.Remove(id); }
+            // inaction horns: one driver at 2 s, the others from 3 s, the leader again at 4 s
+            int stage = Session != null && Session.InactionRunning ? (Session.InactionSeconds >= 4 ? 3 : Session.InactionSeconds >= 3 ? 2 : Session.InactionSeconds >= 2 ? 1 : 0) : 0;
+            if (stage > inactionStage && !Paused)
+                foreach (var v in Sim.Vehicles)
+                {
+                    if (!v.Waiting || !views.TryGetValue(v.Id, out var hv) || !hv.view) continue;
+                    bool lead = v.Id == Session.InactionLeaderId;
+                    if ((stage == 1 && lead) || (stage == 2 && !lead) || (stage == 3 && lead)) hv.view.Horn(v.Id.GetHashCode() + stage, Sim.Time + 100 * stage);
+                }
+            inactionStage = stage;
             // A real contact that ends a scored run: the two vehicles break apart (render-only pieces on unscaled time; no colliders).
             while (collisionsShown < Sim.CollisionLog.Count)
             {
@@ -535,7 +639,9 @@ namespace TrafficDemo
             var st = v.Perceived.StateFor(v.From, v.Id);
             bool held = Control.Policy.IsHeld(v.Id);
             string icon, text; float roof; Color hue;
-            if (sel) { icon = "●"; text = Loc.T("label_selected"); roof = 1f; hue = new Color(1f, 0.86f, 0.10f); }
+            bool impatient = Session != null && Session.InactionRunning && v.Id == Session.InactionLeaderId && Session.InactionSeconds >= 3.0;
+            if (sel) { icon = "●"; text = Loc.T("label_selected") + "\n<size=30>" + Loc.T("label_waiting_cmd") + "</size>"; roof = 1f; hue = new Color(1f, 0.86f, 0.10f); }
+            else if (impatient) { icon = "!!"; text = Loc.T("label_impatient"); roof = Mathf.Repeat(Time.time, 0.4f) < 0.2f ? 1f : 0.3f; hue = new Color(1f, 0.15f, 0.1f) * roof; }
             else if (v.Distracted) { icon = "(!)"; text = Loc.T("label_distracted"); roof = 0.5f + 0.5f * Mathf.Abs(Mathf.Sin(Time.time * 7f)); hue = new Color(1f, 0.20f, 0.85f) * roof; }
             else if (released) { icon = "▲"; text = Loc.T("label_released"); roof = 1f; hue = new Color(0.25f, 0.85f, 1f); }
             else if (v.Emergency && v.Phase == VehiclePhase.Approaching) { icon = "+"; text = Loc.T("label_emergency"); roof = 1f; hue = new Color(0.15f, 0.45f, 1f); }
@@ -634,7 +740,7 @@ namespace TrafficDemo
 
             // current lane order (centre)
             string order; Color oc;
-            if (pol.Mode == PolicyMode.GeneralStop) { order = "GENERAL STOP — ALL ROADS"; oc = Red; }
+            if (pol.Mode == PolicyMode.GeneralStop) { order = Loc.T("order_general_line") + "  —  " + GeneralStopStatus(); oc = Red; }
             else if (pol.Mode == PolicyMode.Directional) { order = pol.StopAxis == Axis.NorthSouth ? "NORTH–SOUTH STOP   ·   EAST–WEST GO" : "EAST–WEST STOP   ·   NORTH–SOUTH GO"; oc = Amber; }
             else { order = "PRIORITY TO THE RIGHT"; oc = Grey; }
             var ob = new Rect(W * 0.5f - 330 * k, m, 660 * k, 84 * k); Fill(ob, Panel); Fill(new Rect(ob.x, ob.yMax - 4 * k, ob.width, 4 * k), oc);

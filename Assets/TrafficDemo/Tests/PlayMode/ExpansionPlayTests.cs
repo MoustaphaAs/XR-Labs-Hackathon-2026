@@ -224,7 +224,8 @@ namespace TrafficDemo.Tests
                 }
                 if (d.Session.EmergencyId != null && d.Session.EmergencySeconds > 3.5 && d.State == GameState.Playing)
                 {   // keep the run going: release the waiting ambulance the way a player would (point + beckon)
-                    var a = r.Sim.Find(d.Session.EmergencyId); if (a != null && a.Waiting && r.Sim.LeadOf(a.From) == a) { r.Control.Apply(Order.Of(OrderKind.GeneralStop, "test"), r.Sim.Time, r.Sim); Run(0.6f); r.PointAt(a); Run(0.9f); r.Pipeline.Beckon(); Run(1.3f); r.Synth.Neutral(); }
+                    var a = r.Sim.Find(d.Session.EmergencyId); if (a != null && a.Waiting && r.Sim.LeadOf(a.From) == a) { r.Control.Apply(Order.Of(OrderKind.GeneralStop, "test"), r.Sim.Time, r.Sim); Run(0.6f); r.PointAt(a); Run(0.9f); r.Pipeline.Beckon(); Run(1.3f); r.Synth.Neutral();
+                        r.Control.Apply(Order.Of(OrderKind.Directional, "test", Axis.NorthSouth), r.Sim.Time, r.Sim); } // Update 3: open a road again (a held general stop now ends the run after 5 s)
                 }
                 Assert.Less(r.Sim.Vehicles.Count, 60, "no trapped or leaking vehicles");
             }

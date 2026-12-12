@@ -16,6 +16,7 @@ namespace RoadIncidents
         public float densityFloor=0f;
         public float particleScale=1f;
         public Camera viewCamera;
+        public float fogDensity=0.045f; // Fog preset: about 95 % fog at 38 m (useful visibility roughly 30-50 m)
         public Weather Current {get;private set;}
         public bool Paused {get;private set;}
         ParticleSystem particles;
@@ -49,7 +50,7 @@ namespace RoadIncidents
             initial=Current=w;
             switch(w){
                 case Weather.Cloudy:target=new Target(Hex(0x9caec0),Hex(0xa6b8c5),Hex(0x858f9e),Hex(0xe4efff),.76f,.008f);break;
-                case Weather.Fog:target=new Target(Hex(0xc9d1d1),Hex(0xc9d1d1),Hex(0x9babb0),Hex(0xe1e7e7),.48f,.029f);break;
+                case Weather.Fog:target=new Target(Hex(0xc9d1d1),Hex(0xc9d1d1),Hex(0x9babb0),Hex(0xe1e7e7),.48f,fogDensity);break;
                 case Weather.Rain:target=new Target(Hex(0x546978),Hex(0x8c9ea9),Hex(0x647987),Hex(0xb9cddd),.55f,.015f);break;
                 case Weather.Snow:target=new Target(Hex(0xc3d1de),Hex(0xdce9f0),Hex(0x95acbe),Hex(0xecf5ff),.89f,.019f);break;
                 default:target=new Target(Hex(0x7dbfeb),Hex(0xbcd9e9),Hex(0x898680),Hex(0xffebce),1.25f,.003f);break;

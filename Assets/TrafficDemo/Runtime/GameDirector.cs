@@ -19,6 +19,10 @@ namespace TrafficDemo
         [Header("Expansion")]
         public RI.RoadFx weather;
         public RI.IncidentSession incidents;
+        [Header("Update 3")]
+        public AudioClip whistleClip, wastedClip;
+        [Range(0f, 1f)] public float whistleVolume = 0.9f;
+        public float whistleCooldown = 0.8f;   // s: at most one whistle sound per deliberate gesture
 
         public GameSession Session { get; } = new GameSession();
         public TutorialController Tutorial { get; } = new TutorialController();
@@ -48,6 +52,13 @@ namespace TrafficDemo
         public const float IncidentReadySeconds = 3f;   // get ready: vehicles hold still, gestures are live and count from time zero
         public float ReadyLeft { get; private set; }
         public int IncidentFinishedCount => incidentFinishedCount;
+        public bool InactionExercise { get; private set; }      // incident training 4: officer inaction (main traffic model)
+        public int WhistlesPlayed { get; private set; }
+        public bool WastedShown { get; private set; }
+        public float WastedFade { get; private set; }
+        public string HandCheckStep => hcStep < HandCheckPoses.Length ? HandCheckPoses[hcStep] : "done";
+        static readonly string[] HandCheckPoses = { "open", "fist", "point", "two" };
+        int hcStep; AudioSource sfx; double lastWhistleAt = -10; EmergencyBadge trainingBadge; GameObject dim; Material dimMat; Coroutine wastedRoutine;
         public const string StartPageKey = "roadpolice.startpage"; // one-shot: open this menu page at start (editor menu item)
 
         void Awake()
@@ -60,7 +71,7 @@ namespace TrafficDemo
             foreach (var p in new[] { menu, hud }) if (p) { p.font = font; p.mono = (v, e) => runner.Mono(Mathf.Round(v * 50f) / 50f, e); }
             if (cursorL) cursorL.Init(lineMaterial, runner.Mono(1f, 1f)); if (cursorR) cursorR.Init(lineMaterial, runner.Mono(1f, 1f));
             runner.OrderProcessed += OnOrder;
-            Session.Ended += _ => { runner.Paused = true; ShowPage("results"); };
+            Session.Ended += _ => { runner.Paused = true; if (Session.EndKey == "end_inaction") wastedRoutine = StartCoroutine(InactionSequence()); else ShowPage("results"); };
             Tutorial.RepDone += (l, n) => { tutorialNormalAt = runner.Sim.Time + (l == TutorialController.Lesson.PalmStop ? 3.0 : 2.0); };
             Tutorial.LessonStarted += l => StageLesson(l);
             Loc.Changed += () => { ShowPage(Page); RefreshHud(true); };
@@ -68,6 +79,10 @@ namespace TrafficDemo
             overlay = new GameObject("Hand Skeleton Overlay").AddComponent<HandSkeletonOverlay>(); overlay.Init(lineMaterial, runner.Mono(1f, 1f)); overlay.SetVisible(false);
             runner.SimStepped += OnSimStep;
             RI.ImpactBlocks.KeepClearOf = runner.rigCamera ? runner.rigCamera.transform : null; RI.ImpactBlocks.KeepClearRadius = 4f; // crash pieces stay 4 m from the player
+            // 2D effects source on the head (whistle, defeat sting): audible over rain, traffic and sirens
+            sfx = (runner.rigCamera ? runner.rigCamera.gameObject : gameObject).AddComponent<AudioSource>(); sfx.playOnAwake = false; sfx.spatialBlend = 0f; sfx.priority = 0;
+            trainingBadge = EmergencyBadge.Create(font, lineMaterial);
+            if (runner.spectatorCamera) runner.spectatorCamera.gameObject.AddComponent<FogScale>().scale = 0.6f; // jury view sees a little further in fog
             if (incidents) { incidents.tickInUpdate = false; incidents.showWorldBoard = false; incidents.Finished += OnIncidentFinished; } // subscribed exactly once
             int saved = 0; try { saved = PlayerPrefs.GetInt("roadpolice.weather", 0); } catch { }
             SetWeather((RI.Weather)Mathf.Clamp(saved, 0, 4));
@@ -84,6 +99,7 @@ namespace TrafficDemo
         {
             CurrentWeather = w;
             if (weather) weather.SetWeather(w); // visual and audible only: braking and gesture thresholds are unchanged
+            if (runner) runner.SetLampBoost(w == RI.Weather.Fog ? 3f : w == RI.Weather.Rain || w == RI.Weather.Snow ? 2f : w == RI.Weather.Cloudy ? 1.3f : 1f);
             try { PlayerPrefs.SetInt("roadpolice.weather", (int)w); } catch { }
             if (runner && runner.Pipeline != null) runner.Sim.Log("weather", null, w.ToString());
         }
@@ -120,8 +136,8 @@ namespace TrafficDemo
         // ---------------- modes ----------------
         public void StartMode(GameMode m, Difficulty d)
         {
-            if (m == GameMode.Training) { StartTraining(Exercise); return; }
-            if (incidents) incidents.Exit(); RemoveProxy();
+            if (m == GameMode.Training) { if (InactionExercise) StartInactionDrill(); else StartTraining(Exercise); return; }
+            if (incidents) incidents.Exit(); RemoveProxy(); ClearWasted(); InactionExercise = false;
             Mode = m; Diff = d; runner.Scheduler = null; runner.Session = Session;
             switch (m)
             {
@@ -165,7 +181,7 @@ namespace TrafficDemo
         public void Restart() { if (Mode != GameMode.None) StartMode(Mode, Diff); }
         public void ReturnToMenu()
         {
-            if (incidents) incidents.Exit(); RemoveProxy(); trackingHold = false;
+            if (incidents) incidents.Exit(); RemoveProxy(); trackingHold = false; ClearWasted(); InactionExercise = false; ReadyLeft = 0;
             Mode = GameMode.None; runner.Scheduler = null; runner.Session = null; Session.State = GameState.Menu;
             runner.Configure(CityConfig(false), config.seed, false); StageMenuTraffic(); runner.Paused = true;
             if (ghost) ghost.gameObject.SetActive(false);
@@ -174,14 +190,49 @@ namespace TrafficDemo
 
         void OnOrder(Order o, bool ok)
         {
+            if (ok && o.Kind == OrderKind.Whistle) PlayWhistle();
+            if (Mode == GameMode.Training && InactionExercise && ok && State == GameState.Playing && (o.Kind == OrderKind.Directional || o.Kind == OrderKind.BodyAxis || o.Kind == OrderKind.Beckon))
+            {   // a meaningful release before the drivers lose patience
+                runner.Sim.Log("incident_end", null, $"result=inaction_clear;t={Session.InactionSeconds:0.00}");
+                Session.End(true, "inc_inaction_clear", "", RI.Result.Running, ""); return;
+            }
             if (Mode == GameMode.Tutorial) Tutorial.OnOrder(o, ok);
             if (Mode == GameMode.Training && ok) { var e = IncidentInput(o); if (e != RI.InputEvent.None) { runner.Sim.Log("incident_input", Proxy?.Id, $"{o};event={e}"); incidents.Command(e); } }
         }
 
         // ---------------- incident training (the expansion's three deterministic exercises in the real city) ----------------
+        // One whistle sound per recognized gesture (the recognizer re-arms only after the hand leaves the mouth) plus a cooldown.
+        public bool PlayWhistle()
+        {
+            if (Time.unscaledTimeAsDouble - lastWhistleAt < whistleCooldown || sfx == null || whistleClip == null) return false;
+            lastWhistleAt = Time.unscaledTimeAsDouble; sfx.PlayOneShot(whistleClip, Mathf.Clamp01(whistleVolume)); WhistlesPlayed++; return true;
+        }
+
+        // Incident 4: everyone held by a general stop; the player must give a new command within 5 s (arcade failure otherwise).
+        public void StartInactionDrill()
+        {
+            if (incidents) incidents.Exit(); RemoveProxy(); ClearWasted();
+            InactionExercise = true; Mode = GameMode.Training; Diff = Difficulty.Easy; trackingHold = false;
+            runner.Scheduler = null; runner.Session = Session; runner.autoSpawn = false;
+            var cfg = CityConfig(false); cfg.turnShare = 0f; runner.Configure(cfg, config.seed, false);
+            if (ghost) ghost.gameObject.SetActive(false);
+            Session.Start(GameMode.Training, Difficulty.Easy, runner.Sim);
+            var sim = runner.Sim; runner.Control.Apply(Order.Of(OrderKind.GeneralStop, "incident setup"), sim.Time, sim);
+            foreach (var a in new[] { Approach.North, Approach.East, Approach.South })
+            {
+                sim.Spawn(a, VehicleProfile.FromClass(RoadIncidents.VehicleClass.Sedan, 0.5), -1, sim.StopLineS, 0f);
+                sim.Spawn(a, VehicleProfile.FromClass(RoadIncidents.VehicleClass.Hatchback, 0.5), 0, sim.StopLineS - 7.5f, 0f).Model = 0;
+            }
+            Session.InactionDrill = true; ReadyLeft = IncidentReadySeconds; Session.SuppressInaction = true;
+            sim.Log("incident_start", null, $"exercise=inaction;weather={CurrentWeather}");
+            runner.Paused = false; ShowPage(""); RefreshHud(true);
+            if (spec && !Live && spec.current == SpectatorView.View.Eyes) spec.Set(SpectatorView.View.Officer);
+        }
+
         public void StartTraining(RI.Exercise ex)
         {
             if (!incidents) return;
+            ClearWasted(); InactionExercise = false;
             Exercise = ex; Mode = GameMode.Training; Diff = Difficulty.Easy; trackingHold = false;
             runner.Scheduler = null; runner.Session = Session; runner.autoSpawn = false;
             var cfg = CityConfig(false); cfg.turnShare = 0f;
@@ -223,6 +274,12 @@ namespace TrafficDemo
 
         void OnSimStep(float dt)
         {
+            Session.TrackingOk = !Live || runner.Recognizer.HeadValid; // no inaction time while the headset is not tracking
+            if (Mode == GameMode.Training && InactionExercise)
+            {
+                if (ReadyLeft > 0f) { ReadyLeft = Mathf.Max(0f, ReadyLeft - dt); Session.SuppressInaction = ReadyLeft > 0f; }
+                return;
+            }
             if (Mode != GameMode.Training || !incidents || incidents.Model == null) return;
             // tracking interruption: the exercise waits (no active seconds) until the headset tracks again
             bool lost = Live && !runner.Recognizer.HeadValid;
@@ -347,7 +404,12 @@ namespace TrafficDemo
             fps = Mathf.Lerp(fps, 1f / Mathf.Max(1e-4f, Time.unscaledDeltaTime), 0.05f);
             frameThisUpdate = Live && Extras != null && Extras.FillVisual(visual) ? visual : runner.LastFrame;
             if (State == GameState.Calibration && (!Live || !runner.Live.CalibrationRunning)) FinishCalibration();
-            if ((Page == "calibration" || Page == "tracking") && Time.frameCount % 6 == 0 && menu)
+            if (Page == "handcheck" && hcStep < HandCheckPoses.Length)
+            {   // hand pose exercise: open, fist, one finger, two fingers (any tracked hand)
+                var g = runner.Recognizer; string want = HandCheckPoses[hcStep];
+                if (g.HandL.Pose == want || g.HandR.Pose == want) { hcStep++; menu.Refresh(); }
+            }
+            if ((Page == "calibration" || Page == "tracking" || Page == "rotation" || Page == "handcheck") && Time.frameCount % 6 == 0 && menu)
             {
                 // the status grows (warnings): rebuild the panel when its line count changes, otherwise just refresh the text
                 int lines = Page == "calibration" && Extras?.Calibrator != null ? Extras.Calibrator.Status(runner.Recognizer.Cal).Split('\n').Length : 0;
@@ -373,6 +435,12 @@ namespace TrafficDemo
             if (overlay && overlay.enabled && f != null && g != null) overlay.Show(f, g);
             TickGhost(Time.deltaTime);
             if (runner.spectatorCamera && runner.rigCamera) runner.spectatorCamera.backgroundColor = runner.rigCamera.backgroundColor; // the weather's sky in both views
+            if (dim && dim.activeSelf) { HeadPose(out var dp, out _); dim.transform.position = dp; dimMat.color = new Color(0.02f, 0f, 0f, 0.82f * WastedFade + 0.1f); }
+            // floating countdown above the training ambulance (same clock as the HUD)
+            var mdl = incidents ? incidents.Model : null;
+            if (trainingBadge && Mode == GameMode.Training && !InactionExercise && Exercise == RI.Exercise.Emergency && mdl != null && mdl.Outcome == RI.Result.Running && mdl.Wait.Seconds > 0 && incidents.A)
+                trainingBadge.Show(incidents.A.transform.position + Vector3.up * ((float)mdl.A.Spec.Height + 2.4f), mdl.Wait.Seconds, RI.BlockedClock.Limit, runner.spectatorCamera && runner.spectatorCamera.enabled ? runner.spectatorCamera : runner.rigCamera);
+            else if (trainingBadge) trainingBadge.Hide();
             if (spec)
             {
                 HeadPose(out var hp, out var hr); spec.eyePos = hp; spec.eyeRot = hr;
@@ -484,7 +552,19 @@ namespace TrafficDemo
                     menu.Label(TrackingText, 0.022f, 0.9f, 0.02f, true);
                     menu.RowSized(0.075f, ("skeleton", () => Loc.T(SkeletonOverlay ? "trk_skeleton_on" : "trk_skeleton_off"), () => { SkeletonOverlay = !SkeletonOverlay; menu.Refresh(); }),
                                           ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate));
+                    menu.RowSized(0.075f, ("rotation", () => Loc.T("menu_rotation"), () => ShowPage("rotation")), ("handcheck", () => Loc.T("menu_handcheck"), () => { hcStep = 0; ShowPage("handcheck"); }));
                     menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
+                    break;
+                case "rotation":
+                    menu.Label(() => Loc.T("menu_rotation"), 0.04f, 0.7f, 0.01f);
+                    menu.Label(RotationText, 0.024f, 0.9f, 0.02f, true);
+                    menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("tracking")));
+                    break;
+                case "handcheck":
+                    menu.Label(() => Loc.T("menu_handcheck"), 0.04f, 0.7f, 0.01f);
+                    menu.Label(() => hcStep < HandCheckPoses.Length ? $"{hcStep + 1}/4 · {Loc.T("hc_" + HandCheckPoses[hcStep])}" : Loc.T("hc_done"), 0.04f, 1f, 0.02f);
+                    menu.Label(FingerTable, 0.022f, 0.9f, 0.02f, true);
+                    menu.RowSized(0.075f, ("hcrestart", () => Loc.T("cal_restart"), () => { hcStep = 0; menu.Refresh(); }), ("back", () => Loc.T("menu_back"), () => ShowPage("tracking")));
                     break;
                 case "main":
                     menu.Label(() => Loc.T("subtitle"), 0.034f, 0.7f, 0.02f);
@@ -502,8 +582,9 @@ namespace TrafficDemo
                     foreach (var ex in new[] { RI.Exercise.Distracted, RI.Exercise.EarlyRelease, RI.Exercise.Emergency })
                     {
                         var e = ex; string k = e == RI.Exercise.Distracted ? "inc_distracted" : e == RI.Exercise.EarlyRelease ? "inc_early" : "inc_emergency";
-                        menu.RowSized(0.115f, ("inc_" + e, () => $"{Loc.T(k)}\n<size=38>{Loc.T(k + "_desc")}</size>", () => StartTraining(e)));
+                        menu.RowSized(0.105f, ("inc_" + e, () => $"{Loc.T(k)}\n<size=38>{Loc.T(k + "_desc")}</size>", () => StartTraining(e)));
                     }
+                    menu.RowSized(0.105f, ("inc_Inaction", () => $"{Loc.T("inc_inaction")}\n<size=38>{Loc.T("inc_inaction_desc")}</size>", StartInactionDrill));
                     WeatherRow();
                     menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
                     break;
@@ -527,9 +608,28 @@ namespace TrafficDemo
                     WeatherRow();
                     LanguageRow();
                     break;
+                case "results" when Session.EndKey == "end_inaction":
+                {   // cinematic defeat (original style): dark red WASTED, what happened, how to prevent it, run statistics
+                    var s = Session;
+                    var title = menu.Label(() => Loc.T("wasted"), 0.12f, 1f, 0.01f); title.color = new Color(0.62f, 0.05f, 0.04f); title.fontStyle = FontStyle.Bold;
+                    menu.Label(() => Loc.T("wasted_sub"), 0.032f, 0.9f, 0.02f);
+                    menu.Label(() => Loc.T("inaction_reason"), 0.026f, 0.8f, 0.0f);
+                    menu.Label(() => Wrap(Loc.T("inaction_advice"), 60), 0.026f, 0.95f, 0.02f);
+                    menu.Label(() => Loc.T("res_cleared", s.Cleared) + "   ·   " + Loc.T("res_score", s.Score) + "   ·   " + Loc.T("res_survival", s.Elapsed) + "   ·   " + Loc.T("res_difficulty", Loc.T(Mode == GameMode.Training ? "mode_training" : "menu_" + Diff.ToString().ToLower())), 0.024f, 0.7f, 0.02f);
+                    menu.Row(("retry", () => Loc.T("menu_retry"), Restart));
+                    menu.RowSized(0.08f, ("menu", () => Loc.T("menu_main"), ReturnToMenu), ("practice", () => Loc.T("menu_practice"), StartInactionDrill));
+                    break;
+                }
                 case "results":
                 {
                     var s = Session;
+                    if (s.EndKey == "inc_inaction_clear")
+                    {
+                        menu.Label(() => Loc.T("inc_inaction_clear_title"), 0.05f, 1f, 0.01f);
+                        menu.Label(() => Wrap(Loc.T("inc_inaction_clear_advice"), 56), 0.028f, 0.95f, 0.02f);
+                        menu.Row(("retry", () => Loc.T("menu_retry"), Restart)); menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
+                        break;
+                    }
                     bool debrief = s.EndCause != RI.Result.Running;
                     menu.Label(() => Loc.T(s.Won ? "res_victory" : "res_gameover"), 0.05f, 1f, 0.0f);
                     // the expansion's debrief: what happened, what the player did wrong and how to prevent it (EN / FR / NL)
@@ -588,8 +688,8 @@ namespace TrafficDemo
                 sTut = Mode == GameMode.Tutorial ? "\n\n" : ""; // reserve three lines for the lesson text
                 hudMode = hud.Label(() => sMode, 0.03f, 0.65f, 0.0f);
                 hudScore = hud.Label(() => sScore, 0.06f, 1f, 0.0f);
-                hudOrder = hud.Label(() => sOrder, 0.032f, 1f, 0.01f);
-                hudWarn = hud.Label(() => sWarn, 0.034f, 1f, 0.0f);
+                sOrder = ""; hudOrder = hud.Label(() => sOrder, 0.032f, 1f, 0.01f + 0.032f * 1.3f); // room for the general-stop status line
+                sWarn = ""; hudWarn = hud.Label(() => sWarn, 0.034f, 1f, 0.034f * 1.3f); // two-line warnings (inaction) fit
                 if (Mode == GameMode.Training) sTut = "\n";
                 hudTut = hud.Label(() => sTut, 0.03f, 0.9f, 0.01f);
                 hud.RowSized(0.065f, ("pause", () => Loc.T("menu_pause_btn") + "  ‖", Pause));
@@ -657,6 +757,7 @@ namespace TrafficDemo
             }
             sb.AppendLine($"Pinch: L {(pinchL.Pinching ? "PINCH" : "-")}  R {(pinchR.Pinching ? "PINCH" : "-")}    clicks {Clicks}");
             sb.AppendLine($"Gesture: {g.RawPose} (accepted {g.AcceptedPose})   fingers L {g.FingerPoseL} R {g.FingerPoseR}   whistle {(g.WhistleHand ? "yes" : "-")}");
+            sb.AppendLine(FingerTable());
             sb.AppendLine($"Torso: {g.BodyYaw:0}° {g.TorsoSrc}  axis {g.BodyAxis}  head {g.HeadYawFromTorso:+0;-0}° from torso  {(g.TorsoConfident ? "confident" : "head turned far")}");
             int conf = (g.HeadValid ? 20 : 0) + (g.LeftTrackerValid ? 20 : 0) + (g.RightTrackerValid ? 20 : 0) + (g.LeftJointsValid ? 20 : 0) + (g.RightJointsValid ? 20 : 0);
             sb.AppendLine($"Tracking confidence: {conf}%    calibrated: {(g.Cal.calibrated ? "yes" : "no")}  eye {g.Cal.eyeHeight:0.00} m  arm {g.Cal.armReach:0.00} m");
@@ -669,8 +770,45 @@ namespace TrafficDemo
         public string OrderText()
         {
             var p = runner.Control.Policy;
-            string o = p.Mode == PolicyMode.GeneralStop ? Loc.T("order_general") : p.Mode == PolicyMode.Directional ? Loc.T(p.StopAxis == Axis.NorthSouth ? "order_ns_stop" : "order_ew_stop") : Loc.T("order_normal");
-            return o;
+            if (p.Mode == PolicyMode.GeneralStop) return Loc.T("order_general_line") + "\n<size=40>" + runner.GeneralStopStatus() + "</size>";
+            return (p.Mode == PolicyMode.Directional ? Loc.T(p.StopAxis == Axis.NorthSouth ? "order_ns_stop" : "order_ew_stop") : Loc.T("order_normal"));
+        }
+
+        // Rotation diagnostics: torso vs head, wrist-baseline heading, and each tracked wrist on its own body side.
+        public string RotationText()
+        {
+            var g = runner.Recognizer; var f = runner.LastFrame; var sb = new System.Text.StringBuilder();
+            if (f == null || !f.Head.Valid) return "no head tracking";
+            float head = Compass.YawOf(GestureRecognizer.Flat(f.Head.Rotation * Vector3.forward));
+            sb.AppendLine($"Torso {Mathf.Repeat(g.BodyYaw, 360):000}°   head {Mathf.Repeat(head, 360):000}° ({g.HeadYawFromTorso:+0;-0}° from torso)   source {g.TorsoSrc}");
+            sb.AppendLine($"Wrist baseline {(float.IsNaN(g.RawBaselineYaw) ? "--" : Mathf.Repeat(g.RawBaselineYaw, 360).ToString("000") + "°")}   traffic axis {g.BodyAxis}   avatar {(firstPerson ? Mathf.Repeat(firstPerson.VisualYaw, 360).ToString("000") + "°" : "-")}");
+            string Side(bool left)
+            {
+                var t = left ? f.LeftTracker : f.RightTracker; if (!t.Valid) return $"{(left ? "L" : "R")} tracker: lost (held, no role swap)";
+                float lat = Vector3.Dot(g.TrackerWrist(f, left) - g.Neck(f), g.BodyRight);
+                bool ok = left ? lat < 0.05f : lat > -0.05f;
+                return $"{(left ? "L" : "R")} wrist {(lat < 0 ? "left" : "right")} of the body {lat:+0.00;-0.00} m  {(ok ? "OK" : "CROSSED (identity kept)")}";
+            }
+            sb.AppendLine(Side(true)); sb.AppendLine(Side(false));
+            if (Live && Extras != null) sb.AppendLine($"Tracker roles fixed at calibration: L = {Extras.Status.LeftTrackerName}   R = {Extras.Status.RightTrackerName}");
+            sb.AppendLine("Turn 45 / 90 / 180 / 270 / 360°: both wrists stay OK; look sideways: torso unchanged.");
+            return sb.ToString().TrimEnd();
+        }
+
+        // Per-finger live table (tracking test and hand check): state, extension, confidence, pose, joints, tracker and data age.
+        public string FingerTable()
+        {
+            var g = runner.Recognizer; var f = runner.LastFrame; var sb = new System.Text.StringBuilder();
+            string[] names = { "T", "I", "M", "R", "L" };
+            foreach (bool left in new[] { true, false })
+            {
+                var h = left ? g.HandL : g.HandR; var j = f != null ? (left ? f.LeftJoints : f.RightJoints) : default; var t = f != null ? (left ? f.LeftTracker : f.RightTracker) : default;
+                sb.Append(left ? "LEFT  " : "RIGHT ");
+                for (int i = 0; i < 5; i++) sb.Append($"{names[i]} {HandPoseClassifier.Short(h.State[i])} {h.Extension[i] * 100:0}%  ");
+                sb.AppendLine();
+                sb.AppendLine($"      pose {h.Pose} ({h.PoseConfidence * 100:0}%)  joints {h.ValidJoints}/26 {(h.UsingAngles ? "angles" : "distances")}  data age {(j.P != null || j.Valid ? (j.Age * 1000).ToString("0") + " ms" : "--")}  tracker {(t.Valid ? t.Position.ToString("F2") : "lost")}");
+            }
+            return sb.ToString().TrimEnd();
         }
         public string WarningText()
         {
@@ -682,15 +820,57 @@ namespace TrafficDemo
                 "warn_gridlock" => Loc.T("warn_gridlock", Loc.Road(P(0)), P(1)),
                 "warn_emergency" => Loc.T("warn_emergency", Loc.Road(P(0))),
                 "warn_emergency_blocked" => Loc.T("warn_emergency_blocked", Loc.Road(P(0)), P(1), P(2)),
+                "warn_inaction" => Loc.T("warn_inaction", P(0)),
                 _ => Loc.T("warn_queue", Loc.Road(P(0)))
             };
         }
 
-        public string ExerciseKey() => Exercise == RI.Exercise.Distracted ? "inc_distracted" : Exercise == RI.Exercise.EarlyRelease ? "inc_early" : "inc_emergency";
+        public string ExerciseKey() => InactionExercise ? "inc_inaction" : Exercise == RI.Exercise.Distracted ? "inc_distracted" : Exercise == RI.Exercise.EarlyRelease ? "inc_early" : "inc_emergency";
+
+        // ---------------- officer inaction: controlled arcade sequence, then the WASTED screen ----------------
+        System.Collections.IEnumerator InactionSequence()
+        {
+            WastedShown = false; WastedFade = 0f;
+            runner.StartCharge(Session.InactionLeaderId ?? Session.EndDetail);   // the car moves; the camera never does
+            float t0 = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - t0 < 1.1f) yield return null;
+            var hit = Resources.Load<AudioClip>("RoadIncidents/Impact"); if (hit && sfx) sfx.PlayOneShot(hit, 1f);
+            ShowDim(true); t0 = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - t0 < 0.6f) { WastedFade = (Time.realtimeSinceStartup - t0) / 0.6f * 0.5f; yield return null; }
+            if (wastedClip && sfx) sfx.PlayOneShot(wastedClip, 0.9f);
+            WastedShown = true; AnchorMenu(HeadYaw()); ShowPage("results");
+            t0 = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - t0 < 1.5f) { WastedFade = 0.5f + 0.5f * (Time.realtimeSinceStartup - t0) / 1.5f; yield return null; }
+            WastedFade = 1f; wastedRoutine = null;
+        }
+
+        void ShowDim(bool on)
+        {
+            if (on && !dim)
+            {
+                dim = GameObject.CreatePrimitive(PrimitiveType.Sphere); dim.name = "Defeat dim"; Destroy(dim.GetComponent<Collider>());
+                dim.transform.localScale = Vector3.one * 6f; // radius 3 m: the menu (1.5 m) stays in front, the world behind darkens
+                dimMat = new Material(Shader.Find("Sprites/Default")); dimMat.renderQueue = 2950; dim.GetComponent<Renderer>().sharedMaterial = dimMat;
+                dim.GetComponent<Renderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                dim.layer = 8; // first-person layer: the headset (and the jury's eyes view) sees it, the jury's other views do not
+            }
+            if (dim) dim.SetActive(on);
+        }
+
+        void ClearWasted()
+        {
+            if (wastedRoutine != null) { StopCoroutine(wastedRoutine); wastedRoutine = null; }
+            if (runner) runner.StopCharge(); ShowDim(false); WastedShown = false; WastedFade = 0f;
+        }
 
         // The one warning shown in the headset HUD and on the jury screen: emergency clock > session warnings > distracted approach.
         public string CurrentWarning()
         {
+            if (Mode == GameMode.Training && InactionExercise && State == GameState.Playing)
+            {
+                if (ReadyLeft > 0f) return Loc.T("inc_ready", Mathf.CeilToInt(ReadyLeft));
+                return Session.InactionRunning ? Loc.T("warn_inaction", (Session.Rules.inactionSeconds - Session.InactionSeconds).ToString("0.0")) : "";
+            }
             if (Mode == GameMode.Training && incidents && incidents.Model != null && incidents.Model.Outcome == RI.Result.Running)
             {
                 var m = incidents.Model;
@@ -708,6 +888,7 @@ namespace TrafficDemo
         }
         public float WarningSeverity()
         {
+            if (Mode == GameMode.Training && InactionExercise) return (float)(Session.InactionSeconds / Session.Rules.inactionSeconds);
             if (Mode == GameMode.Training && incidents && incidents.Model != null) return (float)(incidents.Model.Wait.Seconds / RI.BlockedClock.Limit);
             return Session.WarningSeverity;
         }
@@ -719,7 +900,13 @@ namespace TrafficDemo
         }
 
         // ---------------- spectator overlay (jury screen) ----------------
-        GUIStyle sBig, sMid, sSmall; Texture2D white;
+        GUIStyle sBig, sMid, sSmall; Texture2D white, vignette;
+        static Texture2D Vignette()
+        {
+            var t = new Texture2D(64, 64, TextureFormat.RGBA32, false) { wrapMode = TextureWrapMode.Clamp };
+            for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) { float d = new Vector2(x / 63f - 0.5f, y / 63f - 0.5f).magnitude / 0.707f; t.SetPixel(x, y, new Color(0, 0, 0, Mathf.SmoothStep(0.15f, 1f, d) * 0.95f)); }
+            t.Apply(); return t;
+        }
         void OnGUI()
         {
             if (runner.spectatorCamera == null || !runner.spectatorCamera.enabled) return;
@@ -729,6 +916,20 @@ namespace TrafficDemo
             sBig = S(34, FontStyle.Bold); sMid = S(18, FontStyle.Bold); sSmall = S(14, FontStyle.Normal);
             void Fill(Rect r, Color c) { var o = GUI.color; GUI.color = c; GUI.DrawTexture(r, white); GUI.color = o; }
             float W = Screen.width, m = 16 * k;
+            if (WastedFade > 0f)
+            {   // jury screen: darkened view, vignette, dark-red title
+                Fill(new Rect(0, 0, W, Screen.height), new Color(0.02f, 0f, 0f, 0.55f * WastedFade));
+                if (vignette == null) vignette = Vignette();
+                var oc = GUI.color; GUI.color = new Color(1, 1, 1, WastedFade); GUI.DrawTexture(new Rect(0, 0, W, Screen.height), vignette); GUI.color = oc;
+                if (WastedShown)
+                {
+                    var big = S(120, FontStyle.Bold); big.normal.textColor = new Color(0.62f, 0.05f, 0.04f, WastedFade);
+                    GUI.Label(new Rect(0, Screen.height * 0.08f, W, 150 * k), Loc.T("wasted"), big);
+                    var sub = S(22, FontStyle.Italic); sub.normal.textColor = new Color(0.85f, 0.8f, 0.78f, WastedFade);
+                    GUI.Label(new Rect(0, Screen.height * 0.08f + 140 * k, W, 70 * k), Loc.T("wasted_sub"), sub);
+                }
+                return;
+            }
             if (State == GameState.Playing || State == GameState.Paused || State == GameState.Results)
             {
                 var r = new Rect(W * 0.5f - 230 * k, m + 92 * k, 460 * k, 64 * k); Fill(r, new Color(0.04f, 0.04f, 0.05f, 0.85f));

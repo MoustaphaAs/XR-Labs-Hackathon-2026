@@ -8,6 +8,9 @@ namespace RoadIncidents
         public VehicleClass kind;
         public Color paint=new Color(.06f,.28f,.8f);
         public Material litTemplate;
+        // TrafficControlVR: per-part materials from the game's vehicle library (null = the kit's own flat colour).
+        public Material paintMaterial;
+        public static System.Func<VehicleView,string,bool,Color,Material> PartMaterial;
         readonly Dictionary<Color,Material> materials=new Dictionary<Color,Material>();
         readonly List<GameObject> left=new List<GameObject>(),right=new List<GameObject>();
         GameObject blueL,blueR;
@@ -36,6 +39,8 @@ namespace RoadIncidents
         GameObject Box(string label,float x,float y,float z,float w,float h,float l,uint hex,bool bright=false)
         {
             var c=hex==0?paint:RoadFx.Hex(hex);
+            Material lib=PartMaterial!=null?PartMaterial(this,label,hex==0,c):null;
+            if(lib)return Piece(shell.transform,label,new Vector3(x,y,z),new Vector3(w,h,l),lib);
             if(!materials.TryGetValue(c,out var m))
             {
                 m=CreatePaint(c,litTemplate);materials[c]=m;

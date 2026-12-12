@@ -95,6 +95,13 @@ namespace TrafficDemo
         public float palmHold = 0.4f, palmFingersUp = 0.6f, palmMaxDy = 0.5f;
         public float headYawFree = 65f;          // head may turn this far from the torso without lowering torso confidence
         public float asymmetricReach = 0.30f;    // wrist-to-neck distance difference that marks a one-sided reach (no torso update)
+        // General stop from the wrist tracker alone: a hand this far above the headset (m) is a raised arm.
+        public float aboveHeadEnter = 0.15f, aboveHeadStay = 0.08f;
+        // Torso heading continuity: per-step change accepted from the wrist baseline, or any change the headset agrees with.
+        public float torsoMaxStepDeg = 25f, torsoHeadAgreeDeg = 50f;
+        // Per-finger classification (sum of the three flexion angles, degrees) with hysteresis, and frames to confirm a hand pose.
+        public float fingerExtendEnter = 44f, fingerExtendExit = 70f, fingerCurlEnter = 120f, fingerCurlExit = 100f;
+        public int poseConfirmFrames = 3;
     }
 
     public enum ArmPose { None, Down, Vertical, Lateral }
@@ -114,6 +121,8 @@ namespace TrafficDemo
         public bool HeadValid, LeftTrackerValid, RightTrackerValid, LeftJointsValid, RightJointsValid, ChestValid;
         public string FingerPoseL = "-", FingerPoseR = "-", PointCandidate = "", LastNote = "";
         public bool TorsoConfident = true; public float HeadYawFromTorso; public bool WhistleHand; public string PalmCandidate = "";
+        public float RawBaselineYaw = float.NaN;   // this step's wrist-baseline heading (NaN = not usable), for the rotation diagnostics
+        public readonly HandPoseClassifier HandL = new HandPoseClassifier(true), HandR = new HandPoseClassifier(false);
 
         string candidate = "neutral"; double candidateSince; double leftPoseAt = -1; string emittedFor = null; bool rearmedFlag;
         float torsoCandYaw; double torsoCandSince = -1;
@@ -126,7 +135,7 @@ namespace TrafficDemo
         {
             BodyYaw = yaw; BodyAxis = Compass.AxisOfYaw(yaw); TorsoSrc = TorsoSource.Calibration;
             candidate = AcceptedPose = RawPose = "neutral"; emittedFor = null; leftPoseAt = -1; torsoCandSince = -1;
-            pointId = null; palmHist.Clear(); fingersLostSince = -1;
+            pointId = null; palmHist.Clear(); fingersLostSince = -1; HandL.Reset(); HandR.Reset();
             whistleSince = -1; whistleArmed = true; palmSince = -1; palmId = null; palmArmed = true;
         }
 
@@ -170,8 +179,9 @@ namespace TrafficDemo
 
             if (!HeadValid) { RawPose = "no head tracking"; LeftArm = RightArm = ArmPose.None; ExpireIfNeeded(orders, selectedId, src, t, false); return orders; }
 
-            FingerPoseL = LeftJointsValid ? FingerPoseWithPalm(f.LeftJoints) : "lost";
-            FingerPoseR = RightJointsValid ? FingerPoseWithPalm(f.RightJoints) : "lost";
+            // per-finger classification with hysteresis and a short confirmation window; missing joints are never a pose
+            FingerPoseL = HandL.Update(LeftJointsValid ? f.LeftJoints : default, Cfg);
+            FingerPoseR = HandR.Update(RightJointsValid ? f.RightJoints : default, Cfg);
 
             // --- Torso heading ---
             UpdateTorso(f, t, orders, src);
@@ -229,6 +239,8 @@ namespace TrafficDemo
             Vector3 d = v / r;
             if ((hand - f.Head.Position).magnitude < Cfg.nearHead) return ArmPose.Down; // head scratching, adjusting the headset
             bool stay = prev == ArmPose.Vertical;
+            // Hand clearly above the head: general stop, whatever the elbow bend or the shoulder estimate (tracker only).
+            if (hand.y - f.Head.Position.y > (stay ? Cfg.aboveHeadStay : Cfg.aboveHeadEnter) && Flat(hand - f.Head.Position).magnitude < 0.7f) return ArmPose.Vertical;
             if (r > Cal.armReach * (stay ? Cfg.extendStay : Cfg.extendEnter) && d.y > (stay ? Cfg.verticalStay : Cfg.verticalEnter)) return ArmPose.Vertical;
             stay = prev == ArmPose.Lateral;
             Vector3 side = left ? -BodyRight : BodyRight;
@@ -239,19 +251,24 @@ namespace TrafficDemo
             return ArmPose.Down;
         }
 
+        // Torso heading from the wrist baseline (left -> right tracker identities from calibration, never from world X).
+        // Continuous: every step that moves less than torsoMaxStepDeg is followed, so a real turn of any size is tracked; a larger jump
+        // is accepted only when the headset agrees (recovery after an arm pose or tracking loss), so crossed wrists never flip it.
+        // Held during pointing, palm stops, one-arm poses and one-sided reaches. The traffic axis changes only from a steady heading.
         void UpdateTorso(BodyFrame f, double t, List<Order> orders, string src)
         {
             float? yaw = null; TorsoSource s = TorsoSource.Held;
-            bool fingerGesture = FingerPoseL == "point" || FingerPoseL == "open" || FingerPoseL == "palm" || FingerPoseR == "point" || FingerPoseR == "open" || FingerPoseR == "palm";
-            // One arm in an order pose (single-arm stop, pointing): keep the previous reliable heading.
+            bool aimed = FingerPoseL == "point" || FingerPoseL == "palm" || FingerPoseR == "point" || FingerPoseR == "palm";
             bool oneArm = (LeftArm == ArmPose.Vertical || LeftArm == ArmPose.Lateral) != (RightArm == ArmPose.Vertical || RightArm == ArmPose.Lateral);
-            HeadYawFromTorso = Mathf.DeltaAngle(BodyYaw, Compass.YawOf(Flat(f.Head.Rotation * Vector3.forward)));
+            float headYaw = Compass.YawOf(Flat(f.Head.Rotation * Vector3.forward));
+            HeadYawFromTorso = Mathf.DeltaAngle(BodyYaw, headYaw);
             TorsoConfident = Mathf.Abs(HeadYawFromTorso) <= Cfg.headYawFree || TorsoSrc == TorsoSource.HandsBaseline || TorsoSrc == TorsoSource.ChestTracker;
+            RawBaselineYaw = float.NaN;
             if (ChestValid)
             {
                 yaw = Compass.YawOf(Flat(f.Chest.Rotation * Vector3.forward)) - Cal.chestYawOffset; s = TorsoSource.ChestTracker;
             }
-            else if (LeftTrackerValid && RightTrackerValid && !fingerGesture && !oneArm)
+            else if (LeftTrackerValid && RightTrackerValid && !aimed && !oneArm)
             {
                 Vector3 hl = Hand(f, true), hr = Hand(f, false);
                 Vector3 nk = Neck(f);
@@ -260,27 +277,25 @@ namespace TrafficDemo
                 if (b.magnitude >= Cfg.baselineMin && b.magnitude <= Cfg.baselineMax && Mathf.Abs(hr.y - hl.y) <= Cfg.baselineMaxDy)
                 {
                     float y = Compass.YawOf(Vector3.Cross(b.normalized, Vector3.up));
-                    // > 135 deg from the last reliable heading means crossed hands or swapped roles: reject.
-                    if (Mathf.Abs(Mathf.DeltaAngle(y, BodyYaw)) <= 135f) { yaw = y; s = TorsoSource.HandsBaseline; }
+                    RawBaselineYaw = y;
+                    bool continuous = Mathf.Abs(Mathf.DeltaAngle(y, BodyYaw)) <= Cfg.torsoMaxStepDeg;
+                    bool headAgrees = Mathf.Abs(Mathf.DeltaAngle(y, headYaw)) <= Cfg.torsoHeadAgreeDeg;
+                    if (continuous || headAgrees) { yaw = y; s = TorsoSource.HandsBaseline; }
                     else LastNote = "torso: crossed/swapped hands rejected";
                 }
             }
+            if (yaw != null) { BodyYaw = Mathf.Repeat(yaw.Value, 360f); TorsoSrc = s; }
+            else if (TorsoSrc == TorsoSource.ChestTracker || TorsoSrc == TorsoSource.HandsBaseline) { TorsoSrc = TorsoSource.Held; TorsoHeldSince = t; }
+
+            // traffic axis: only from a heading held within torsoStableDeg for torsoStableTime (a turn in progress changes nothing)
             bool stable = false;
             if (yaw != null)
             {
-                if (torsoCandSince < 0 || Mathf.Abs(Mathf.DeltaAngle(yaw.Value, torsoCandYaw)) > Cfg.torsoStableDeg) { torsoCandYaw = yaw.Value; torsoCandSince = t; }
+                if (torsoCandSince < 0 || Mathf.Abs(Mathf.DeltaAngle(BodyYaw, torsoCandYaw)) > Cfg.torsoStableDeg) { torsoCandYaw = BodyYaw; torsoCandSince = t; }
                 stable = s == TorsoSource.ChestTracker || t - torsoCandSince >= Cfg.torsoStableTime;
             }
             else torsoCandSince = -1;
-
-            if (!stable)
-            {
-                // Keep the last reliable heading on ambiguous samples.
-                if (TorsoSrc == TorsoSource.ChestTracker || TorsoSrc == TorsoSource.HandsBaseline) { TorsoSrc = TorsoSource.Held; TorsoHeldSince = t; }
-                return;
-            }
-            BodyYaw = yaw.Value; TorsoSrc = s;
-            if (Compass.AngleToAxis(BodyYaw, BodyAxis) > Cfg.axisSwitchDeg)
+            if (stable && Compass.AngleToAxis(BodyYaw, BodyAxis) > Cfg.axisSwitchDeg)
             {
                 BodyAxis = Compass.AxisOfYaw(BodyYaw);
                 orders.Add(Order.Of(OrderKind.BodyAxis, src, BodyAxis));

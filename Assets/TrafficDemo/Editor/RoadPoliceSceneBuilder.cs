@@ -22,12 +22,14 @@ namespace TrafficDemo.EditorTools
         const string Male13 = Root + "/Models/Officer/Male_13.fbx", StartPlank = Root + "/Models/Officer/StartPlank.fbx";
         const int LayerFP = 8, LayerTP = 9;
         public static bool FirstPersonStartPlank = false;
+        static VehicleLibrary vehicleLibrary;
         static readonly string[] HeadParts = { "CC_Base_Body.001", "CC_Base_Eye", "CC_Base_Teeth", "CC_Base_Tongue", "Classic_short", "Kevin_Brow" };
 
         [MenuItem("XR Labs/Road Police/Build Game Scenes")]
         public static void BuildBoth()
         {
             OfficerModels.Configure();
+            vehicleLibrary = VehicleLookBuilder.Build();
             Build(false); Build(true);
             var keep = EditorBuildSettings.scenes.Where(s => s.path != FullScene && s.path != LightScene);
             EditorBuildSettings.scenes = new[] { new EditorBuildSettingsScene(FullScene, true), new EditorBuildSettingsScene(LightScene, true) }.Concat(keep).ToArray();
@@ -103,6 +105,13 @@ namespace TrafficDemo.EditorTools
             // emission variant is in the build; the plain Standard variant comes from the Base material
             var paintTemplate = AssetAt(MonoDir + "/PaintGlow.mat", () => new Material(Shader.Find("Standard")), m => { m.color = Color.white; m.EnableKeyword("_EMISSION"); m.SetColor("_EmissionColor", Color.black); m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.None; });
             runner.paintTemplate = paintTemplate;
+            runner.vehicleLibrary = vehicleLibrary ? vehicleLibrary : AssetDatabase.LoadAssetAtPath<VehicleLibrary>(VehicleLookBuilder.LibraryPath);
+            // metallic paint, chrome and glass reflect the city (no skybox): one realtime probe rendered once at start
+            var probe = new GameObject("Reflection Probe").AddComponent<ReflectionProbe>();
+            probe.transform.position = new Vector3(0, 5f, 0); probe.mode = UnityEngine.Rendering.ReflectionProbeMode.Realtime;
+            probe.refreshMode = UnityEngine.Rendering.ReflectionProbeRefreshMode.OnAwake; probe.timeSlicingMode = UnityEngine.Rendering.ReflectionProbeTimeSlicingMode.NoTimeSlicing;
+            probe.size = new Vector3(220f, 60f, 220f); probe.resolution = light ? 64 : 128; probe.clearFlags = UnityEngine.Rendering.ReflectionProbeClearFlags.SolidColor;
+            probe.backgroundColor = sky; probe.farClipPlane = light ? 120f : 170f; probe.hdr = false; probe.importance = 1;
             runner.officer = officer; runner.rigCamera = cam; runner.spectatorCamera = spec;
             var liveType = Type.GetType("TrafficDemo.XR.LiveXRInputSource, TrafficDemo.XR");
             if (liveType != null)
@@ -119,6 +128,17 @@ namespace TrafficDemo.EditorTools
             var fp = FirstPersonStartPlank
                 ? Avatar(StartPlank, "Officer (first person)", OfficerAvatar.RigKind.Mixamo, true, LayerFP, null)
                 : Avatar(Male13, "Officer (first person)", OfficerAvatar.RigKind.CCBase, true, LayerFP, null);
+            if (fp)
+            {   // first person: arms, hands, fingers and sleeves only (spectator body and ghost stay complete); meshes saved as assets
+                fp.armsOnly = true;
+                string armDir = Root + "/Models/Generated/Officer"; Directory.CreateDirectory(armDir);
+                OfficerAvatar.FilterArmsOnly(fp.gameObject, m =>
+                {
+                    string path = $"{armDir}/{m.name}.asset"; var old = AssetDatabase.LoadAssetAtPath<Mesh>(path);
+                    if (old != null) { EditorUtility.CopySerialized(m, old); UnityEngine.Object.DestroyImmediate(m); return old; }
+                    AssetDatabase.CreateAsset(m, path); return m;
+                });
+            }
             var ghostMat = AssetAt(MonoDir + "/Ghost.mat", () => new Material(Shader.Find("TrafficDemo/MonoGhost")));
             var ghost = Avatar(Male13, "Tutorial ghost", OfficerAvatar.RigKind.CCBase, false, 0, ghostMat);
 
@@ -140,6 +160,8 @@ namespace TrafficDemo.EditorTools
             var inc = incRoot.AddComponent<RI.IncidentSession>();
             inc.environmentFx = fx; inc.vehicleMaterial = paintTemplate; inc.viewer = camGo.transform; inc.tickInUpdate = false; inc.showWorldBoard = false;
             director.weather = fx; director.incidents = inc;
+            director.whistleClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Whistle.wav");
+            director.wastedClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Wasted.wav");
 
             string path = light ? LightScene : FullScene;
             Directory.CreateDirectory(Path.GetDirectoryName(path));

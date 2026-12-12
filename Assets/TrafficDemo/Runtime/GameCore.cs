@@ -34,6 +34,7 @@ namespace TrafficDemo
         // Expansion: seconds between scheduled emergency vehicles (0 = none) and the share of turning trips.
         public float emergencyEasy = 95f, emergencyMedium = 70f, emergencyHard = 45f, endlessEmergencyStart = 90f, endlessEmergencyMin = 40f;
         public float turnShare = 0.45f;
+        public float inactionSeconds = 5f, inactionWarnSeconds = 3f, inactionRelevantRange = 40f; // officer inaction (arcade failure)
         public int emergencyPoints = 250;
         public float EmergencyEvery(Difficulty d) => d == Difficulty.Easy ? emergencyEasy : d == Difficulty.Medium ? emergencyMedium : emergencyHard;
 
@@ -46,6 +47,12 @@ namespace TrafficDemo
         readonly System.Random rng; readonly GameRules rules; readonly DifficultyPreset preset; readonly bool endless;
         double next = 1.0, startedAt = -1; int lastApproach = -1;
         double nextEmergency = double.MaxValue; bool emergencyRequested; readonly float emergencyEvery;
+        // Distraction: exactly one distracted driver in every group of ten ordinary spawns, at a random slot of the group, and only as
+        // the leading vehicle of an empty approach (never behind another car). Ambulances and scripted vehicles are not counted.
+        public int OrdinarySpawned { get; private set; }
+        public int DistractedSpawned { get; private set; }
+        public bool DistractionEnabled => DistractedShare > 0f;   // Easy and the start of Endless stay fully compliant
+        int groupSlot = -1;
         public float Interval { get; private set; }
         public float EmergencyEvery => emergencyEvery;
         public void RequestEmergency() => emergencyRequested = true; // jury: an ambulance on demand
@@ -94,11 +101,23 @@ namespace TrafficDemo
             }
             if (t < next) return null;
             next = t + lo + (hi - lo) * rng.NextDouble();
-            int a = rng.Next(4); if (a == lastApproach) a = rng.Next(4); lastApproach = a; // mild spread over the four roads
+            int a = rng.Next(4); if (a == lastApproach) a = rng.Next(4);
+            if (DistractionEnabled && OrdinarySpawned % 10 == 0 && groupSlot < 0) groupSlot = rng.Next(10);
+            bool due = DistractionEnabled && OrdinarySpawned % 10 == groupSlot;
+            if (due)
+            {
+                // the distracted trip must lead its queue: an approach with no approaching vehicle
+                int pick = -1;
+                for (int q = 0; q < 4 && pick < 0; q++) { int c = (a + q) % 4; if (sim.LeadOf((Approach)c) == null) pick = c; }
+                if (pick < 0) { next = t + 0.5; sim.Log("distracted_waiting", null, "no empty approach"); return null; } // retry soon; not counted
+                a = pick;
+            }
+            lastApproach = a;
             bool truck = rng.NextDouble() < TruckShare;
             var kind = PickClass(truck);
             var profile = VehicleProfile.FromClass(kind, rng.NextDouble());
-            bool distracted = rng.NextDouble() < DistractedShare;
+            bool distracted = due;
+            rng.NextDouble(); // keeps the seeded sequence of the earlier per-spawn draw
             double tr = rng.NextDouble();
             var turn = tr < sim.Cfg.turnShare * 0.5 ? RI.Turn.Left : tr < sim.Cfg.turnShare ? RI.Turn.Right : RI.Turn.Straight;
             if (!sim.HasRoomToSpawn((Approach)a, profile))
@@ -106,7 +125,10 @@ namespace TrafficDemo
                 sim.SpawnBlocked++; sim.Log("spawn_blocked", null, ((Approach)a).ToString());
                 return null;
             }
-            return sim.Spawn((Approach)a, profile, ModelFor(kind), 0f, -1f, distracted, turn);
+            var v = sim.Spawn((Approach)a, profile, ModelFor(kind), 0f, -1f, distracted, turn);
+            OrdinarySpawned++; if (distracted) DistractedSpawned++;
+            if (OrdinarySpawned % 10 == 0) groupSlot = -1;
+            return v;
         }
     }
 
@@ -123,6 +145,13 @@ namespace TrafficDemo
         public RI.Result EndCause = RI.Result.Running;   // the expansion's classification of the terminal event (debrief title and advice)
         public string EndVehicles = "";                 // vehicles involved, e.g. "Hatchback N3 / BoxTruck TE2"
         public string EmergencyId; public double EmergencySeconds; // the ambulance currently blocked, if any
+        // Officer inaction: all traffic held by a general stop with nothing happening. Runs only in scored modes and its drill.
+        public bool InactionDrill;            // incident training: inaction is the only loss
+        public bool TrackingOk = true;        // false while the headset is not tracking (the director sets it)
+        public bool SuppressInaction;         // get-ready phase of an exercise
+        public double InactionSeconds { get; private set; }
+        public bool InactionRunning { get; private set; }
+        public string InactionLeaderId { get; private set; }
         public string WarningKey = "", WarningArg = ""; public float WarningSeverity; // 0..1
         public readonly float[] StalledFor = new float[4];
         public bool Scored => Mode == GameMode.Endless || Mode == GameMode.Timed;
@@ -134,6 +163,7 @@ namespace TrafficDemo
         {
             Mode = m; Diff = d; State = GameState.Playing; Score = Cleared = Trucks = Whistles = Collisions = 0; Elapsed = 0; TimeLeft = Rules.timedSeconds;
             Won = false; EndKey = EndDetail = WarningKey = WarningArg = EndVehicles = ""; EndCause = RI.Result.Running; EmergencyId = null; EmergencySeconds = 0; WarningSeverity = 0; Array.Clear(StalledFor, 0, 4);
+            InactionDrill = false; SuppressInaction = false; TrackingOk = true; InactionSeconds = 0; InactionRunning = false; InactionLeaderId = null;
             simSeen = sim != null ? sim.Events.Count : 0;
         }
 
@@ -153,6 +183,43 @@ namespace TrafficDemo
             if (detail == null) return "";
             foreach (var part in detail.Split(';')) { int i = part.IndexOf('='); if (i > 0 && part.Substring(0, i) == name) return part.Substring(i + 1); }
             return "";
+        }
+
+        // Starts only when a general stop holds at least one waiting ordinary vehicle, every vehicle near its line has stopped and nothing
+        // is still committed in the junction. Keeps running while the stop holds someone (re-raising the arm does not reset it);
+        // a release (directional order, beckon, emergency priority) ends the stop and resets it. At inactionSeconds the run ends.
+        bool TickInaction(TrafficSim sim, float dt)
+        {
+            var pol = sim.Control.Policy;
+            bool hold = TrackingOk && !SuppressInaction && pol.Mode == PolicyMode.GeneralStop && pol.ReleasedVehicle == null;
+            string leader = null; double since = double.MaxValue; bool waiting = false, settled = true;
+            if (hold)
+                foreach (var v in sim.Vehicles)
+                {
+                    if (v.External) continue;
+                    if (v.Phase == VehiclePhase.Entered) settled = false;
+                    if (v.Phase != VehiclePhase.Approaching) continue;
+                    // relevant: each road's leading vehicle near its line (followers still joining the queue do not matter)
+                    if (sim.LeadOf(v.From) == v && sim.DistToStopLine(v) < Rules.inactionRelevantRange && (v.NoReturn || v.Speed > 0.1f)) settled = false;
+                    if (!v.Emergency && v.Waiting)
+                    {
+                        waiting = true;
+                        double ws = v.WaitingSince >= 0 ? v.WaitingSince : sim.Time;
+                        if (sim.LeadOf(v.From) == v && ws < since) { since = ws; leader = v.Id; }
+                    }
+                }
+            bool run = hold && waiting && (InactionRunning || settled);
+            if (!run) { InactionRunning = false; InactionSeconds = 0; InactionLeaderId = null; return false; }
+            InactionRunning = true; InactionLeaderId = leader ?? InactionLeaderId;
+            InactionSeconds += dt;
+            if (InactionSeconds >= Rules.inactionSeconds - 1e-4)
+            {
+                InactionSeconds = Rules.inactionSeconds;
+                var lv = sim.Find(InactionLeaderId);
+                End(false, "end_inaction", InactionLeaderId ?? "", RI.Result.Running, lv != null ? $"{lv.Kind} {lv.Id}" : "");
+                return true;
+            }
+            return false;
         }
 
         public void Tick(TrafficSim sim, float dt)
@@ -177,6 +244,7 @@ namespace TrafficDemo
                 else if (e.Kind == "emergency_blocked" && HasLosses) { End(false, "end_emergency", Field(e.Detail, "approach"), RI.Result.EmergencyBlocked, Who(sim, e.VehicleId)); return; }
                 else if (e.Kind == "spawn_blocked" && HasLosses) { End(false, "end_spawn", e.Detail); return; }
             }
+            if ((HasLosses || InactionDrill) && TickInaction(sim, dt)) return;
             if (!HasLosses) return;
 
             // Gridlock: a lane with a car waiting where nothing has moved for gridlockSeconds.
@@ -190,7 +258,8 @@ namespace TrafficDemo
                     if (v.Waiting) queued = true;
                     if (v.Speed > 0.3f) moving = true;
                 }
-                StalledFor[i] = queued && !moving ? StalledFor[i] + dt : 0f;
+                // a general stop is judged by the officer-inaction rule instead (5 s); gridlock counts directional and priority holds
+                StalledFor[i] = queued && !moving && sim.Control.Policy.Mode != PolicyMode.GeneralStop ? StalledFor[i] + dt : 0f;
                 if (StalledFor[i] > worst) { worst = StalledFor[i]; worstLane = i; }
                 if (StalledFor[i] >= Rules.gridlockSeconds) { End(false, "end_gridlock", ((Approach)i).ToString()); return; }
             }
@@ -204,6 +273,11 @@ namespace TrafficDemo
                 if (v.Clock.Seconds > 0) { WarningKey = "warn_emergency_blocked"; WarningArg = $"{v.From}|{v.Clock.Seconds:0.0}|{RI.BlockedClock.Limit - v.Clock.Seconds:0.0}"; WarningSeverity = (float)(v.Clock.Seconds / RI.BlockedClock.Limit); }
                 else { WarningKey = "warn_emergency"; WarningArg = v.From.ToString(); WarningSeverity = 0.4f; }
                 break;
+            }
+            if (InactionRunning && InactionSeconds >= Rules.inactionWarnSeconds && (WarningKey == "" || Rules.inactionSeconds - InactionSeconds < RI.BlockedClock.Limit - EmergencySeconds))
+            {
+                WarningKey = "warn_inaction"; WarningArg = $"{Rules.inactionSeconds - InactionSeconds:0.0}";
+                WarningSeverity = (float)Math.Min(1, (InactionSeconds - Rules.inactionWarnSeconds) / (Rules.inactionSeconds - Rules.inactionWarnSeconds));
             }
             if (WarningKey == "" && worst >= Rules.gridlockWarnSeconds)
             {
@@ -391,6 +465,34 @@ namespace TrafficDemo
             ["inc_hint_early"] = new[] { "Wait until the truck's rear has cleared, then point at the blue car and beckon", "Attendez que l'arrière du camion soit passé, puis pointez la voiture bleue et faites signe", "Wacht tot de achterkant van de vrachtwagen voorbij is, wijs dan de blauwe auto aan en wenk" },
             ["inc_hint_emergency"] = new[] { "Stop the other road (arm up), then point at the ambulance and beckon", "Arrêtez l'autre voie (bras levé), puis pointez l'ambulance et faites signe", "Stop de andere weg (arm omhoog), wijs dan de ambulance aan en wenk" },
             ["inc_ready"] = new[] { "GET READY  {0}", "PRÉPAREZ-VOUS  {0}", "MAAK JE KLAAR  {0}" },
+            ["warn_inaction"] = new[] { "IMPATIENT DRIVERS  {0} s\nGIVE A COMMAND", "CONDUCTEURS IMPATIENTS  {0} s\nDONNEZ UN ORDRE", "ONGEDULDIGE BESTUURDERS  {0} s\nGEEF EEN BEVEL" },
+            ["end_inaction"] = new[] { "You held all traffic for 5 seconds without a new command", "Vous avez bloqué tout le trafic 5 secondes sans nouvel ordre", "Je hield al het verkeer 5 seconden tegen zonder nieuw bevel" },
+            ["wasted"] = new[] { "WASTED", "WASTED", "WASTED" },
+            ["wasted_sub"] = new[] { "You held traffic for too long.\nAn impatient driver ignored your order.", "Vous avez retenu le trafic trop longtemps.\nUn conducteur impatient a ignoré votre ordre.", "Je hield het verkeer te lang tegen.\nEen ongeduldige bestuurder negeerde je bevel." },
+            ["inaction_reason"] = new[] { "Failure: officer inaction (general stop held with no new command)", "Échec : inaction de l'agent (arrêt général maintenu sans nouvel ordre)", "Mislukt: passieve agent (algemene stop zonder nieuw bevel)" },
+            ["inaction_advice"] = new[] { "Within 5 s of stopping everyone, open a road (arms out sideways) or wave one car through (point, then beckon).", "Dans les 5 s après l'arrêt général, ouvrez une voie (bras tendus) ou faites passer une voiture (pointer puis appeler).", "Open binnen 5 s na de algemene stop een weg (armen opzij) of laat één auto door (wijzen, dan wenken)." },
+            ["res_difficulty"] = new[] { "Difficulty: {0}", "Difficulté : {0}", "Moeilijkheid: {0}" },
+            ["res_survival"] = new[] { "Survived {0:0} s", "Survécu {0:0} s", "{0:0} s overleefd" },
+            ["res_cleared"] = new[] { "{0} vehicles cleared", "{0} véhicules passés", "{0} voertuigen door" },
+            ["menu_practice"] = new[] { "Practise this scenario", "S'entraîner à ce scénario", "Dit scenario oefenen" },
+            ["inc_inaction"] = new[] { "4 · Officer inaction", "4 · Inaction de l'agent", "4 · Passieve agent" },
+            ["inc_inaction_desc"] = new[] { "Everyone is stopped: give a new command within 5 s", "Tout le monde est arrêté : donnez un ordre en moins de 5 s", "Iedereen staat stil: geef binnen 5 s een nieuw bevel" },
+            ["inc_hint_inaction"] = new[] { "Release a road (arms out sideways, 3) or point at a waiting car and beckon (P, K) before 5 s", "Libérez une voie (bras tendus, 3) ou pointez une voiture et appelez-la (P, K) avant 5 s", "Geef een weg vrij (armen opzij, 3) of wijs een auto aan en wenk (P, K) binnen 5 s" },
+            ["inc_inaction_clear_title"] = new[] { "Traffic released in time", "Trafic libéré à temps", "Verkeer op tijd vrijgegeven" },
+            ["inc_inaction_clear_advice"] = new[] { "You gave a new command before the drivers lost patience.", "Vous avez donné un nouvel ordre avant que les conducteurs ne perdent patience.", "Je gaf een nieuw bevel voordat de bestuurders hun geduld verloren." },
+            ["label_impatient"] = new[] { "IMPATIENT", "IMPATIENT", "ONGEDULDIG" },
+            ["label_waiting_cmd"] = new[] { "WAITING FOR COMMAND", "ATTEND UN ORDRE", "WACHT OP BEVEL" },
+            ["order_general_line"] = new[] { "GENERAL STOP", "ARRÊT GÉNÉRAL", "ALGEMENE STOP" },
+            ["order_all_stopped"] = new[] { "ALL APPROACHES STOPPED", "TOUTES LES VOIES ARRÊTÉES", "ALLE WEGEN STAAN STIL" },
+            ["order_stopping"] = new[] { "STOPPING: {0} braking · {1} clearing", "ARRÊT EN COURS : {0} freinent · {1} dégagent", "STOPPEN: {0} remmen · {1} rijden door" },
+            ["emergency_badge"] = new[] { "EMERGENCY", "URGENCE", "NOODGEVAL" },
+            ["menu_rotation"] = new[] { "Rotation check", "Contrôle de rotation", "Rotatiecontrole" },
+            ["menu_handcheck"] = new[] { "Hand pose check", "Contrôle des mains", "Handhoudingscontrole" },
+            ["hc_open"] = new[] { "Open your hand", "Ouvrez la main", "Open je hand" },
+            ["hc_fist"] = new[] { "Close your fist", "Fermez le poing", "Maak een vuist" },
+            ["hc_point"] = new[] { "Point with ONE finger", "Pointez avec UN doigt", "Wijs met ÉÉN vinger" },
+            ["hc_two"] = new[] { "Extend TWO fingers", "Tendez DEUX doigts", "Strek TWEE vingers" },
+            ["hc_done"] = new[] { "Hand poses recognised", "Positions des mains reconnues", "Handhoudingen herkend" },
             ["mode_training"] = new[] { "INCIDENT TRAINING", "ENTRAÎNEMENT", "INCIDENTTRAINING" },
             ["warn_emergency"] = new[] { "AMBULANCE APPROACHING FROM {0}", "AMBULANCE ARRIVE DU {0}", "AMBULANCE NADERT UIT {0}" },
             ["warn_emergency_blocked"] = new[] { "AMBULANCE BLOCKED {1} s  ·  {2} s LEFT", "AMBULANCE BLOQUÉE {1} s  ·  ENCORE {2} s", "AMBULANCE GEBLOKKEERD {1} s  ·  NOG {2} s" },

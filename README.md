@@ -13,6 +13,8 @@ Builds: desktop game `Builds/Desktop/TrafficControlVR.exe` (full city); Focus 3 
 
 **Headset in one click:** connect the Focus 3 by USB and double-click `Tools\Deploy-Focus3.cmd` (checks the device, installs, launches, saves logs to `Logs\Headset\`). `Tools\Pull-Focus3-Logs.cmd` fetches logs later. In the headset: a guided 8-step calibration, then menus by hand ray + pinch; your officer body, arms, hands and fingers follow the two wrist trackers and the headset's hand tracking.
 
+**Update 3 (2026-12-12):** part-by-part vehicle materials with eight paint finishes; a tracker-only general stop that also wakes distracted drivers; exactly one distracted driver per ten ordinary spawns (always a queue leader); a synthesized police whistle; denser fog (about 35 m useful visibility); a floating emergency countdown above blocked ambulances; arms and hands only in first person; the crossed-arms-after-turning fix; per-finger pose classification; and a fourth failure, **Officer inaction** (WASTED screen, incident 4). Details and superseded rules: Docs/ARCHITECTURE.md, Update 3. All of it is verified in desktop simulation only.
+
 The rest of this README documents the original rehearsal scene (`TrafficDemo.unity`), which is kept unchanged and still tested.
 
 ---

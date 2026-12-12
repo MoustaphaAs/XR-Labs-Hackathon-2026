@@ -311,7 +311,7 @@ namespace TrafficDemo.XR
                 LeftHandAgeMs = f.LeftJoints.P != null ? f.LeftJoints.Age * 1000f : -1, RightHandAgeMs = f.RightJoints.P != null ? f.RightJoints.Age * 1000f : -1,
                 LeftHandDrops = leftJointDrops, RightHandDrops = rightJointDrops,
                 CameraHeadOffsetM = rigCamera && f.Head.Valid ? (rigCamera.transform.position - f.Head.Position).magnitude : -1,
-                Runtime = StaticInfo(),
+                Runtime = StaticInfo(), LeftTrackerName = L?.Name ?? "-", RightTrackerName = Rr?.Name ?? "-",
             };
             if (Time.frameCount % 10 != 0 && StatusText.Length > 0) return; // ~7 Hz is enough to read
             var sb = new StringBuilder();

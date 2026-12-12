@@ -1,0 +1,201 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: d80db28c4e08a404aa99218d82f8b835, type: 3}
+  m_Name: VehicleLibrary
+  m_EditorClassIdentifier: TrafficDemo.Runtime::TrafficDemo.VehicleLibrary
+  paintNames:
+  - Metallic silver
+  - Pearl white
+  - Midnight black
+  - Dark blue
+  - Red
+  - Grey
+  - Dark green
+  - Champagne
+  paints:
+  - {fileID: 2100000, guid: 44db8ffdd66eb154bb1784c422d18602, type: 2}
+  - {fileID: 2100000, guid: 0c2d96ba0136d45499624fb6aa5c3fde, type: 2}
+  - {fileID: 2100000, guid: a8ebe59924b44894daa7e64f250ebf47, type: 2}
+  - {fileID: 2100000, guid: 098213cf4f5706440896815f42718b74, type: 2}
+  - {fileID: 2100000, guid: 703d9ca5a1218f34e803b2b1823e9678, type: 2}
+  - {fileID: 2100000, guid: 036aa70536c44634693a93bca5dc2a11, type: 2}
+  - {fileID: 2100000, guid: f7601ae3b861e7c46927182da3b6c252, type: 2}
+  - {fileID: 2100000, guid: 48c1992526345a34dae6aecbe437b1de, type: 2}
+  glass: {fileID: 2100000, guid: 8094c4c7f397a3049b5508a452ff41af, type: 2}
+  tyre: {fileID: 2100000, guid: a8f445f3bbfa84343ae009a47a5a3a45, type: 2}
+  rim: {fileID: 2100000, guid: aef3ebc589587304dadc93c82367fc60, type: 2}
+  chrome: {fileID: 2100000, guid: f5b55db663748bc4bafc2d748459f9f4, type: 2}
+  trim: {fileID: 2100000, guid: a23f3f9d5d820ef4c9ccf52547f6557e, type: 2}
+  grille: {fileID: 2100000, guid: 6d8f02961e8bede4c920801a408794d3, type: 2}
+  headlight: {fileID: 2100000, guid: a2bb9e94270c0ab45b406348d3473b38, type: 2}
+  taillight: {fileID: 2100000, guid: c16c17a517cd3c64695b4db674b3c56f, type: 2}
+  indicator: {fileID: 2100000, guid: bed6f77a7ec66bc4fb0196027fe0bba6, type: 2}
+  interior: {fileID: 2100000, guid: 0d4f395f49dabe0438640fc37b3ed719, type: 2}
+  under: {fileID: 2100000, guid: 56315afceaeab7a469756dae035cd0ef, type: 2}
+  plate: {fileID: 2100000, guid: c6407f01ec234da45a957c22ab1a6a25, type: 2}
+  entries:
+  - model: 0
+    renderer: SideVerticals_low
+    mesh: {fileID: 4300000, guid: 28ab81d794267e945b0bd81931b7350f, type: 2}
+    parts: 0000000001000000020000000300000005000000060000000700000008000000
+  - model: 0
+    renderer: SideWindows_low.001
+    mesh: {fileID: 4300000, guid: 0ca602f411f79654294317addaac613b, type: 2}
+    parts: 01000000
+  - model: 1
+    renderer: Body
+    mesh: {fileID: 4300000, guid: dee35c836789cea459610be1efbc3f30, type: 2}
+    parts: 0000000001000000050000000600000007000000080000000a000000
+  - model: 1
+    renderer: Door_FL
+    mesh: {fileID: 4300000, guid: 9203f9badfc65c04da899b3161a4a8d5, type: 2}
+    parts: 0000000001000000050000000a000000
+  - model: 1
+    renderer: Door_FR
+    mesh: {fileID: 4300000, guid: 02e892babf140e64c8cbf531c15399bc, type: 2}
+    parts: 0000000001000000050000000a000000
+  - model: 1
+    renderer: Steer
+    mesh: {fileID: 4300000, guid: df54b58d06b9cf144adbf1f16f19ee79, type: 2}
+    parts: 0a000000
+  - model: 1
+    renderer: Wheel_BL
+    mesh: {fileID: 4300000, guid: 8d5bd0651f3394c489f1ffe192183387, type: 2}
+    parts: 0200000003000000
+  - model: 1
+    renderer: Wheel_BR
+    mesh: {fileID: 4300000, guid: d5309984f4e98254ba5d48d4f1f5e4c5, type: 2}
+    parts: 0200000003000000
+  - model: 1
+    renderer: Wheel_FL
+    mesh: {fileID: 4300000, guid: fab167bc1652055439248668a87d8efc, type: 2}
+    parts: 0200000003000000
+  - model: 1
+    renderer: Wheel_FR
+    mesh: {fileID: 4300000, guid: e15ce4cb3c570594b91397156a47a392, type: 2}
+    parts: 0200000003000000
+  - model: 2
+    renderer: Back_Door_Left_Glass
+    mesh: {fileID: 4300000, guid: eade7bcbea89c754da8328e8247238ae, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: Back_Door_Right_Glass
+    mesh: {fileID: 4300000, guid: ce5ab81035949a44889b1fbc4512a925, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: Back_Left_door
+    mesh: {fileID: 4300000, guid: 2a0cd0959bf7c6b46a80ad8b0c2c04fb, type: 2}
+    parts: 00000000
+  - model: 2
+    renderer: Back_Right_door
+    mesh: {fileID: 4300000, guid: 9dc02d533324c3f49937560f9758e2d6, type: 2}
+    parts: 00000000
+  - model: 2
+    renderer: Body3
+    mesh: {fileID: 4300000, guid: 4f5b004427c35a54eaba46dc61a7386b, type: 2}
+    parts: 000000000400000005000000060000000b0000000c000000
+  - model: 2
+    renderer: Front_Door_Left
+    mesh: {fileID: 4300000, guid: 2ead7baef2d92e34bb268f3fa4ee0ecc, type: 2}
+    parts: 0000000005000000
+  - model: 2
+    renderer: Front_Door_Left_Glass
+    mesh: {fileID: 4300000, guid: 5148e76d6e100744289937ad2f6ad382, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: Front_Door_Right
+    mesh: {fileID: 4300000, guid: b694d75a74b351b4db47d6487f25664e, type: 2}
+    parts: 0000000005000000
+  - model: 2
+    renderer: Front_Door_Right_Glass
+    mesh: {fileID: 4300000, guid: 8bf3419bb701768438a925cf11e07684, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: Glass1
+    mesh: {fileID: 4300000, guid: 1127171c139d7614790cc8fedf6c4818, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: Glass1.001
+    mesh: {fileID: 4300000, guid: f93f89f25bbcadf4dae09df913d59347, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: interior2
+    mesh: {fileID: 4300000, guid: f3c0a0e1922b9e241b6f4445b0c3693a, type: 2}
+    parts: 0a000000
+  - model: 2
+    renderer: LeftBackGlass
+    mesh: {fileID: 4300000, guid: 80db59e089b95614ebd93a08fdf04593, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: LeftSignal
+    mesh: {fileID: 4300000, guid: 2f09a3e8d3243f84eac7da514120179f, type: 2}
+    parts: 07000000
+  - model: 2
+    renderer: Lights
+    mesh: {fileID: 4300000, guid: 44e874f1c10c3c842a99c27d4ee54125, type: 2}
+    parts: 0700000008000000
+  - model: 2
+    renderer: NO_Plate
+    mesh: {fileID: 4300000, guid: b9e56e87f784a554680fd924603c86a4, type: 2}
+    parts: 0c000000
+  - model: 2
+    renderer: RightBackGlass
+    mesh: {fileID: 4300000, guid: 602744f4c780c7544a4ad71e5584dad7, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: RightGlass
+    mesh: {fileID: 4300000, guid: c0baf0efd0e9f374496688d02ee7d5fd, type: 2}
+    parts: 07000000
+  - model: 2
+    renderer: RoofGlass
+    mesh: {fileID: 4300000, guid: a6b7ccd1d7853a64bbeb99cf7bb12bd1, type: 2}
+    parts: 01000000
+  - model: 2
+    renderer: Spear_tier
+    mesh: {fileID: 4300000, guid: 7fcaa70366e96ba46ac233d7ffb6ffb3, type: 2}
+    parts: 0200000003000000
+  - model: 2
+    renderer: stairing1
+    mesh: {fileID: 4300000, guid: b704b961d2c34254e93a0691bb4c71f1, type: 2}
+    parts: 0a000000
+  - model: 2
+    renderer: tire_back_left
+    mesh: {fileID: 4300000, guid: 5d1cb8887bc9daf42a7c670b40fcc884, type: 2}
+    parts: 0200000003000000
+  - model: 2
+    renderer: tire_back_right
+    mesh: {fileID: 4300000, guid: 06240b207dd192f4081c911f464941d4, type: 2}
+    parts: 0200000003000000
+  - model: 2
+    renderer: tire_front_left
+    mesh: {fileID: 4300000, guid: 91e35e4969345a747837ca4ba5f61a85, type: 2}
+    parts: 0200000003000000
+  - model: 2
+    renderer: tire_front_right1
+    mesh: {fileID: 4300000, guid: 0d5e8514d91069e4eb4b92f29ef6b50c, type: 2}
+    parts: 0200000003000000
+  - model: 2
+    renderer: wheelmount_back_left
+    mesh: {fileID: 4300000, guid: d0dd53335071d934eaedf1d653d0fce3, type: 2}
+    parts: 03000000
+  - model: 2
+    renderer: wheelmount_back_left1536
+    mesh: {fileID: 4300000, guid: 595c6b1588570304ebf9e47cb01045a6, type: 2}
+    parts: 03000000
+  - model: 2
+    renderer: wheelmount_back_right
+    mesh: {fileID: 4300000, guid: bb10cdd7f97d0bb418cc80783370bb81, type: 2}
+    parts: 03000000
+  - model: 2
+    renderer: wheelmount_front_left
+    mesh: {fileID: 4300000, guid: 33cf2d876d1df1745a2c64ae936ab75e, type: 2}
+    parts: 03000000
