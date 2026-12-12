@@ -48,6 +48,7 @@ namespace TrafficDemo
         public const float IncidentReadySeconds = 3f;   // get ready: vehicles hold still, gestures are live and count from time zero
         public float ReadyLeft { get; private set; }
         public int IncidentFinishedCount => incidentFinishedCount;
+        public const string StartPageKey = "roadpolice.startpage"; // one-shot: open this menu page at start (editor menu item)
 
         void Awake()
         {
@@ -97,6 +98,8 @@ namespace TrafficDemo
             if (!Live) { runner.Recognizer.Cal.calibrated = true; runner.Recognizer.Cal.forwardYaw = 0; }
             AnchorMenu(0f);
             ShowPage(State == GameState.Calibration ? "calibration" : "main");
+            string start = ""; try { start = PlayerPrefs.GetString(StartPageKey, ""); if (start != "") { PlayerPrefs.DeleteKey(StartPageKey); PlayerPrefs.Save(); } } catch { }
+            if (start == "training" && State == GameState.Menu) ShowPage("training");
         }
 
         SimConfig CityConfig(bool rehearsalBehaviour)

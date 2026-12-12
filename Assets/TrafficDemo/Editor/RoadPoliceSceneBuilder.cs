@@ -40,6 +40,14 @@ namespace TrafficDemo.EditorTools
         [MenuItem("XR Labs/Road Police/Open Game Scene")]
         public static void OpenGame() { if (EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) EditorSceneManager.OpenScene(FullScene); }
 
+        [MenuItem("XR Labs/Road Police/Play Incident Training")]
+        public static void PlayTraining()
+        {
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+            PlayerPrefs.SetString(GameDirector.StartPageKey, "training"); PlayerPrefs.Save(); // consumed once by the director
+            EditorSceneManager.OpenScene(FullScene); EditorApplication.isPlaying = true;
+        }
+
         [MenuItem("XR Labs/Road Police/Play Game Scene")]
         public static void PlayGame()
         {
