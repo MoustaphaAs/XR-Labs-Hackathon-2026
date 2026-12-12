@@ -15,6 +15,14 @@ Builds: desktop game `Builds/Desktop/TrafficControlVR.exe` (full city); Focus 3 
 
 **Update 3 (2026-12-12):** part-by-part vehicle materials with eight paint finishes; a tracker-only general stop that also wakes distracted drivers; exactly one distracted driver per ten ordinary spawns (always a queue leader); a synthesized police whistle; denser fog (about 35 m useful visibility); a floating emergency countdown above blocked ambulances; arms and hands only in first person; the crossed-arms-after-turning fix; per-finger pose classification; and a fourth failure, **Officer inaction** (WASTED screen, incident 4). Details and superseded rules: Docs/ARCHITECTURE.md, Update 3. All of it is verified in desktop simulation only.
 
+**Update 4 (2026-12-12):**
+- An icon-based menu and HUD, with flags for the languages and icons for the weather.
+- Difficulty as shifts: Morning shift, Midday traffic and Evening rush. Each has its own light, and the evening has headlights and impatient drivers.
+- Dense fog with low-lying mist.
+- The body now pivots with you even when the trackers are lost or you turned while holding a pose.
+
+See Docs/UPDATE4_SETUP.md. All of this has been checked in desktop simulation only.
+
 The rest of this README documents the original rehearsal scene (`TrafficDemo.unity`), which is kept unchanged and still tested.
 
 ---

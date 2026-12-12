@@ -12,8 +12,8 @@ namespace TrafficDemo
     [Serializable]
     public class DifficultyPreset
     {
-        public float spawnMin, spawnMax, truckShare, distractedShare;
-        public DifficultyPreset(float min, float max, float trucks, float distracted) { spawnMin = min; spawnMax = max; truckShare = trucks; distractedShare = distracted; }
+        public float spawnMin, spawnMax, truckShare, distractedShare, impatientShare;
+        public DifficultyPreset(float min, float max, float trucks, float distracted, float impatient = 0f) { spawnMin = min; spawnMax = max; truckShare = trucks; distractedShare = distracted; impatientShare = impatient; }
     }
 
     // Editable game rules (stored in the GameConfig asset). Interval = seconds between two spawns at the junction.
@@ -26,7 +26,8 @@ namespace TrafficDemo
         public int carPoints = 100, truckPoints = 150;
         public DifficultyPreset easy = new DifficultyPreset(5.0f, 7.0f, 0.05f, 0.00f);
         public DifficultyPreset medium = new DifficultyPreset(3.5f, 5.0f, 0.15f, 0.08f);
-        public DifficultyPreset hard = new DifficultyPreset(2.5f, 3.5f, 0.25f, 0.20f);
+        public DifficultyPreset hard = new DifficultyPreset(2.5f, 3.5f, 0.25f, 0.20f, 0.30f);
+        public float endlessImpatient = 0.30f;      // Endless: impatient drivers once the evening rush starts
         // Endless: starts at Easy pacing and tightens every minute until the player loses.
         public float endlessIntervalPerMinute = 0.85f, endlessMinInterval = 1.2f;
         public float endlessTrucksPerMinute = 0.05f, endlessMaxTrucks = 0.40f;
@@ -58,10 +59,13 @@ namespace TrafficDemo
         public void RequestEmergency() => emergencyRequested = true; // jury: an ambulance on demand
         public float TruckShare { get; private set; }
         public float DistractedShare { get; private set; }
+        public float ImpatientShare { get; private set; }
+        public int ImpatientSpawned { get; private set; }
+        readonly System.Random impatientRng; // separate stream: the seeded traffic of every mode stays as it was
 
         public SpawnScheduler(int seed, GameRules r, GameMode mode, Difficulty d)
         {
-            rng = new System.Random(seed); rules = r; endless = mode == GameMode.Endless; preset = endless ? r.easy : r.For(d);
+            rng = new System.Random(seed); impatientRng = new System.Random(seed * 31 + 7); rules = r; endless = mode == GameMode.Endless; preset = endless ? r.easy : r.For(d);
             Interval = (preset.spawnMin + preset.spawnMax) * 0.5f; TruckShare = preset.truckShare; DistractedShare = preset.distractedShare;
             emergencyEvery = endless ? r.endlessEmergencyStart : r.EmergencyEvery(d);
         }
@@ -85,6 +89,7 @@ namespace TrafficDemo
             Interval = (lo + hi) * 0.5f;
             TruckShare = endless ? Mathf.Min(rules.endlessMaxTrucks, preset.truckShare + rules.endlessTrucksPerMinute * minutes) : preset.truckShare;
             DistractedShare = endless ? Mathf.Min(rules.endlessMaxDistracted, preset.distractedShare + rules.endlessDistractedPerMinute * minutes) : preset.distractedShare;
+            ImpatientShare = endless ? (TimeOfDay.ForEndless(minutes) == DayTime.Evening ? rules.endlessImpatient : 0f) : preset.impatientShare;
             // Emergency encounter: scheduled (seeded) or requested; one ambulance at a time, straight through.
             if ((emergencyRequested || t >= nextEmergency) && !sim.Vehicles.Exists(x => x.Emergency && x.Phase != VehiclePhase.Cleared))
             {
@@ -127,6 +132,7 @@ namespace TrafficDemo
             }
             var v = sim.Spawn((Approach)a, profile, ModelFor(kind), 0f, -1f, distracted, turn);
             OrdinarySpawned++; if (distracted) DistractedSpawned++;
+            if (!distracted && ImpatientShare > 0f && impatientRng.NextDouble() < ImpatientShare) { v.Impatient = true; ImpatientSpawned++; }
             if (OrdinarySpawned % 10 == 0) groupSlot = -1;
             return v;
         }
@@ -391,13 +397,23 @@ namespace TrafficDemo
             ["menu_demo"] = new[] { "Six-beat sponsor demo", "Démo sponsor en six temps", "Sponsordemo in zes stappen" },
             ["menu_language"] = new[] { "Language", "Langue", "Taal" },
             ["menu_back"] = new[] { "Back", "Retour", "Terug" },
-            ["menu_easy"] = new[] { "Easy", "Facile", "Makkelijk" },
-            ["menu_medium"] = new[] { "Medium", "Moyen", "Gemiddeld" },
-            ["menu_hard"] = new[] { "Hard", "Difficile", "Moeilijk" },
-            ["menu_choose_difficulty"] = new[] { "Choose a difficulty", "Choisissez une difficulté", "Kies een moeilijkheid" },
-            ["diff_easy_desc"] = new[] { "Calm traffic, every driver obeys", "Trafic calme, tous obéissent", "Rustig verkeer, iedereen gehoorzaamt" },
-            ["diff_medium_desc"] = new[] { "Busier, some distracted drivers", "Plus dense, quelques distraits", "Drukker, soms afgeleide chauffeurs" },
-            ["diff_hard_desc"] = new[] { "Rush hour, trucks, many distracted", "Heure de pointe, camions, distraits", "Spits, vrachtwagens, veel afgeleid" },
+            ["menu_easy"] = new[] { "Morning shift", "Service du matin", "Ochtenddienst" },
+            ["menu_medium"] = new[] { "Midday traffic", "Trafic de midi", "Middagverkeer" },
+            ["menu_hard"] = new[] { "Evening rush", "Heure de pointe du soir", "Avondspits" },
+            ["menu_choose_difficulty"] = new[] { "Pick your shift", "Choisissez votre service", "Kies je dienst" },
+            ["tile_training"] = new[] { "Incidents", "Incidents", "Incidenten" },
+            ["tile_endless"] = new[] { "Endless", "Infini", "Eindeloos" },
+            ["tile_timer"] = new[] { "Timer", "Chrono", "Tijdrit" },
+            ["tile_menu"] = new[] { "Menu", "Menu", "Menu" },
+            ["tile_practice"] = new[] { "Practise", "S'entraîner", "Oefenen" },
+            ["tile_demo"] = new[] { "Demo", "Démo", "Demo" },
+            ["tile_tracking"] = new[] { "Tracking", "Suivi", "Tracking" },
+            ["tile_recalibrate"] = new[] { "Calibrate", "Calibrer", "Kalibreren" },
+            ["tile_recenter"] = new[] { "Recenter", "Recentrer", "Centreren" },
+            ["tile_ambulance"] = new[] { "Ambulance", "Ambulance", "Ambulance" },
+            ["diff_easy_desc"] = new[] { "Light traffic · all obey", "Trafic léger · tous obéissent", "Rustig · iedereen gehoorzaamt" },
+            ["diff_medium_desc"] = new[] { "Busier · some distracted", "Plus dense · des distraits", "Drukker · soms afgeleid" },
+            ["diff_hard_desc"] = new[] { "Trucks · impatient drivers", "Camions · impatients", "Vrachtwagens · ongeduldig" },
             ["menu_pause_btn"] = new[] { "Pause", "Pause", "Pauze" },
             ["menu_pause"] = new[] { "Paused", "Pause", "Gepauzeerd" },
             ["menu_resume"] = new[] { "Resume", "Reprendre", "Hervatten" },

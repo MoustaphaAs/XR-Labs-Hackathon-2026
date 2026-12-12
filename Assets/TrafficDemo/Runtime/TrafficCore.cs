@@ -175,6 +175,7 @@ namespace TrafficDemo
         public float Delay;                // reaction delay sampled for the current decision
         // attention
         public bool Distracted;            // misses the next officer stop until whistled at or palm-stopped
+        public bool Impatient;             // evening rush: reacts at the fastest delay when released, honks when held long (never runs a stop)
         public int MissedVersion = -1;     // policy version this driver failed to notice (runs it)
         public bool RunningStop => Distracted && MissedVersion >= 0;
         // expansion
@@ -469,6 +470,7 @@ namespace TrafficDemo
                     if (v.MissedVersion >= 0 && !becomesStop) v.MissedVersion = -1; // the order it missed is gone
                     // New order: driver acts after the reaction delay. Point of no return evaluated now.
                     v.Delay = SampleDelay();
+                    if (v.Impatient && policy.StateFor(v.From, v.Id) != ApproachState.Stop) v.Delay = Cfg.reactionDelayMin >= 0 ? Cfg.reactionDelayMin : Cfg.reactionDelay * 0.5f;
                     v.Pending = policy; v.ReactAt = Time + v.Delay;
                     if (v.Phase == VehiclePhase.Approaching && becomesStop)
                     {

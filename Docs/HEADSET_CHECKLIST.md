@@ -107,6 +107,17 @@ Run the same 10 points and pinches twice and fill in:
 | Pinch clicks out of 10 tries | /10 | /10 |
 | Arms above head / sideways still followed | no (cameras only) | |
 
+## Update 4 checks (icon menu, shifts, fog, body pivot)
+
+- [ ] Menu by hand ray + pinch: mode tiles, the five weather icons and the three flags each select on one pinch. The selected weather and flag show a blue tile with a yellow bar.
+- [ ] Shift page: point at each shift and see the city light change (morning gold, noon white, dusk orange with headlights) before starting.
+- [ ] Evening rush: headlights readable; frame rate at dusk in the light scene.
+- [ ] Fog: cars visible from about 25-30 m; ground mist drifting around the junction, no flat sheets in front of the eyes when looking down; frame rate with mist (45 puffs in the Focus 3 scene).
+- [ ] Body pivot with trackers on: turn 90, 180 and 360 deg with arms down. Look down: shoulders, arms and hands turn with you, no crossing.
+- [ ] Turn while pointing at a car, then lower the arm while looking back over the shoulder: within about half a second the body (and, once steady, the traffic axis) takes the new direction.
+- [ ] Trackers switched off (or out of range): turn around. The visible body follows the head once it turns more than about 65 deg, then settles behind the gaze within a few seconds. No traffic order changes.
+- [ ] Bare hands only (trackers off): with both hands in front of the headset, a turn moves the body (optical wrists).
+
 ## Afterwards
 
 - [ ] `Tools\Pull-Focus3-Logs.cmd`; keep the CSV, diagnostics and logcat files with the workbook rows.

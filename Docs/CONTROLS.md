@@ -59,6 +59,16 @@ Rehearsal keys move a synthetic officer. Orders still come from the gesture reco
 
 Tracking test page: **Rotation check** (torso vs head, each wrist on its own side) and **Hand pose check** (open, fist, one finger, two fingers, with a live per-finger table).
 
+## Menu (Update 4)
+
+The menu is mostly icons:
+- **Top row:** Tutorial, Incidents, Endless, Timer, Demo.
+- **Weather:** sun, cloud, fog, rain, snow.
+- **Language:** UK, French and Dutch flags.
+- **Tools:** tracking test, calibrate, recenter.
+
+**Timer** opens the shift choice: **Morning shift** (easy), **Midday traffic** (medium) and **Evening rush** (hard, dusk, impatient drivers). Hovering over a shift previews its light. On the desktop, use the mouse, or the arrow keys and Enter. `Y` cycles the weather; Fog adds ground mist.
+
 ## Incident training (main menu > Incident training)
 
 Three replayable exercises in the real city; Retry or Main menu on the result screen. Each starts with a 3-second GET READY: the vehicles hold still, your gestures already count (from time zero), and no blocked time accumulates.
@@ -74,8 +84,8 @@ Three replayable exercises in the real city; Retry or Main menu on the result sc
 
 1. Menu appears; traffic is frozen. Switch Français / Nederlands / English: every label changes.
 2. **Tutorial**: W three times (lesson 1), 2 three times with 1 in between (lesson 2), 3 then 5 then wait 1 s then B, three times (lesson 3), P then K three times (lesson 4), G three times (palm stop).
-3. **Timer > Hard**: let it run. Use 2/3/4/B to stop roads, P+K to release single cars, W when a `(!) DISTRACTED` car appears. Leave one road stopped: after 8 s its board counts down, after 15 s the run ends with the gridlock result.
+3. **Timer > Evening rush** (Hard): let it run. Use 2/3/4/B to stop roads, P+K to release single cars, W when a `(!) DISTRACTED` car appears. Leave one road stopped: after 8 s its board counts down, after 15 s the run ends with the gridlock result.
 4. **Endless**: traffic density and trucks increase every minute until a loss.
 5. **Six-beat sponsor demo**: the original six beats, straight through, unchanged.
 6. **Incident training**: each exercise once lost and once cleared (table above); change the weather between runs.
-7. **Ambulance in a scored run**: Timer > Medium, press `J`; stop the crossing road and wave the ambulance through within 5 s.
+7. **Ambulance in a scored run**: Timer > Midday traffic (Medium), press `J`; stop the crossing road and wave the ambulance through within 5 s.

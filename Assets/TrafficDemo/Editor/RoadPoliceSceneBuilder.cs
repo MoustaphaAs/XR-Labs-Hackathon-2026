@@ -162,6 +162,14 @@ namespace TrafficDemo.EditorTools
             director.weather = fx; director.incidents = inc;
             director.whistleClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Whistle.wav");
             director.wastedClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Wasted.wav");
+            // ---- Update 4: icon UI, ground mist for the Fog weather ----
+            director.icons = IconBuilder.Build();
+            var mistMat = AssetAt(MonoDir + "/Mist.mat", () => new Material(Shader.Find("TrafficDemo/Mist")));
+            mistMat.shader = Shader.Find("TrafficDemo/Mist"); mistMat.mainTexture = AssetDatabase.LoadAssetAtPath<Texture2D>(IconBuilder.MistTexturePath);
+            mistMat.color = new Color(1, 1, 1, 0.35f); EditorUtility.SetDirty(mistMat);
+            var mist = new GameObject("Ground Mist").AddComponent<GroundMist>(); mist.transform.position = Vector3.zero;
+            mist.material = mistMat; mist.maxParticles = light ? 45 : 70; mist.radius = light ? 30f : 34f;
+            director.mist = mist;
 
             string path = light ? LightScene : FullScene;
             Directory.CreateDirectory(Path.GetDirectoryName(path));

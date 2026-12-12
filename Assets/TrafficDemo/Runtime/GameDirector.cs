@@ -23,6 +23,11 @@ namespace TrafficDemo
         public AudioClip whistleClip, wastedClip;
         [Range(0f, 1f)] public float whistleVolume = 0.9f;
         public float whistleCooldown = 0.8f;   // s: at most one whistle sound per deliberate gesture
+        [Header("Update 4")]
+        public UiIcons icons;                  // flags, weather, shift, mode and action icons (XR Labs > Road Police > Build UI Icons)
+        public GroundMist mist;                // low-lying mist around the junction, on in Fog
+        public DayTime CurrentDay { get; private set; } = DayTime.Midday;
+        Func<Texture> Ic(string name) { var t = icons ? icons.Get(name) : null; return () => t; }
 
         public GameSession Session { get; } = new GameSession();
         public TutorialController Tutorial { get; } = new TutorialController();
@@ -68,7 +73,7 @@ namespace TrafficDemo
             Session.Rules = config.rules;
             runner.gameKeysExternal = true; runner.monochrome = true;
             spec = runner.spectatorCamera ? runner.spectatorCamera.GetComponent<SpectatorView>() : null;
-            foreach (var p in new[] { menu, hud }) if (p) { p.font = font; p.mono = (v, e) => runner.Mono(Mathf.Round(v * 50f) / 50f, e); }
+            foreach (var p in new[] { menu, hud }) if (p) { p.font = font; p.mono = (v, e) => runner.Mono(Mathf.Round(v * 50f) / 50f, e); p.colour = c => runner.Col(c, 1f); p.iconMaterial = lineMaterial; }
             if (cursorL) cursorL.Init(lineMaterial, runner.Mono(1f, 1f)); if (cursorR) cursorR.Init(lineMaterial, runner.Mono(1f, 1f));
             runner.OrderProcessed += OnOrder;
             Session.Ended += _ => { runner.Paused = true; if (Session.EndKey == "end_inaction") wastedRoutine = StartCoroutine(InactionSequence()); else ShowPage("results"); };
@@ -99,9 +104,26 @@ namespace TrafficDemo
         {
             CurrentWeather = w;
             if (weather) weather.SetWeather(w); // visual and audible only: braking and gesture thresholds are unchanged
-            if (runner) runner.SetLampBoost(w == RI.Weather.Fog ? 3f : w == RI.Weather.Rain || w == RI.Weather.Snow ? 2f : w == RI.Weather.Cloudy ? 1.3f : 1f);
+            if (mist) mist.Set(w == RI.Weather.Fog);
+            ApplyLamps();
             try { PlayerPrefs.SetInt("roadpolice.weather", (int)w); } catch { }
             if (runner && runner.Pipeline != null) runner.Sim.Log("weather", null, w.ToString());
+        }
+
+        // Time of day (the difficulty's shift): sun angle and colour, ambient, sky and fog tint over the weather; brighter headlights at dusk.
+        public void SetDayTime(DayTime t)
+        {
+            CurrentDay = t;
+            if (weather) weather.SetDayLight(TimeOfDay.Light(t));
+            ApplyLamps();
+            if (runner && runner.Pipeline != null) runner.Sim.Log("daytime", null, t.ToString());
+        }
+
+        void ApplyLamps()
+        {
+            var w = CurrentWeather;
+            float wb = w == RI.Weather.Fog ? 3f : w == RI.Weather.Rain || w == RI.Weather.Snow ? 2f : w == RI.Weather.Cloudy ? 1.3f : 1f;
+            if (runner) runner.SetLampBoost(Mathf.Max(wb, TimeOfDay.LampBoost(CurrentDay)));
         }
 
         void Start()
@@ -152,6 +174,7 @@ namespace TrafficDemo
             }
             Session.Start(m, d, runner.Sim);
             runner.Sim.Log("weather", null, CurrentWeather.ToString());
+            SetDayTime(m == GameMode.Timed ? TimeOfDay.For(d) : m == GameMode.Endless ? TimeOfDay.ForEndless(0f) : DayTime.Midday);
             runner.Paused = false;
             if (m == GameMode.Tutorial) Tutorial.Restart();
             if (ghost) ghost.gameObject.SetActive(m == GameMode.Tutorial);
@@ -185,6 +208,7 @@ namespace TrafficDemo
             Mode = GameMode.None; runner.Scheduler = null; runner.Session = null; Session.State = GameState.Menu;
             runner.Configure(CityConfig(false), config.seed, false); StageMenuTraffic(); runner.Paused = true;
             if (ghost) ghost.gameObject.SetActive(false);
+            SetDayTime(DayTime.Midday);
             AnchorMenu(HeadYaw()); ShowPage("main");
         }
 
@@ -416,6 +440,16 @@ namespace TrafficDemo
                 if (lines != shownStatusLines) { shownStatusLines = lines; ShowPage(Page); } else menu.Refresh();
             }
             if (DeskInput.Down(KeyCode.F3)) SkeletonOverlay = !SkeletonOverlay;
+            // the day moves on in Endless as the traffic tightens; the shift page previews the hovered shift's light
+            if (State == GameState.Playing && Mode == GameMode.Endless) { var dt = TimeOfDay.ForEndless((float)Session.Elapsed / 60f); if (dt != CurrentDay) SetDayTime(dt); }
+            if (State == GameState.Menu && menu && menu.gameObject.activeSelf)
+            {
+                // the last shift pointed at stays lit while on the shift page (no flicker between tiles); any other page is midday
+                var id = Page == "difficulty" ? menu.Hover?.Id : null;
+                var want = id == "Easy" ? DayTime.Morning : id == "Hard" ? DayTime.Evening : id == "Medium" ? DayTime.Midday : Page == "difficulty" ? CurrentDay : DayTime.Midday;
+                if (want != CurrentDay) SetDayTime(want);
+            }
+            if (mist) mist.Pause(State == GameState.Paused || (weather && weather.Paused));
             if (State == GameState.Playing && Mode == GameMode.Tutorial) TickTutorial();
             HandleKeys();
             HandleInteraction();
@@ -538,7 +572,7 @@ namespace TrafficDemo
             if (page == "") { menu.gameObject.SetActive(false); return; }
             menu.gameObject.SetActive(true); menu.Clear();
             menu.transform.SetPositionAndRotation(menuAnchor, Quaternion.Euler(0, menuYaw, 0));
-            menu.Label(() => Loc.T("title"), 0.085f, 1f, 0.0f);
+            var pageTitle = menu.Label(() => Loc.T("title"), 0.085f, 1f, 0.01f); pageTitle.fontStyle = FontStyle.Bold;
             switch (page)
             {
                 case "calibration":
@@ -567,44 +601,45 @@ namespace TrafficDemo
                     menu.RowSized(0.075f, ("hcrestart", () => Loc.T("cal_restart"), () => { hcStep = 0; menu.Refresh(); }), ("back", () => Loc.T("menu_back"), () => ShowPage("tracking")));
                     break;
                 case "main":
-                    menu.Label(() => Loc.T("subtitle"), 0.034f, 0.7f, 0.02f);
-                    menu.RowSized(0.085f, ("tutorial", () => Loc.T("menu_tutorial"), () => StartMode(GameMode.Tutorial, Difficulty.Easy)), ("training", () => Loc.T("menu_training") + "  ›", () => ShowPage("training")));
-                    menu.RowSized(0.085f, ("endless", () => Loc.T("menu_endless"), () => StartMode(GameMode.Endless, Difficulty.Easy)), ("timer", () => Loc.T("menu_timer") + "  ›", () => ShowPage("difficulty")));
-                    menu.Row(("demo", () => Loc.T("menu_demo"), () => StartMode(GameMode.SponsorDemo, Difficulty.Easy)));
+                    menu.TileRow(0.21f,
+                        ("tutorial", Ic("m_tutorial"), () => Loc.T("menu_tutorial"), () => StartMode(GameMode.Tutorial, Difficulty.Easy)),
+                        ("training", Ic("m_training"), () => Loc.T("tile_training"), () => ShowPage("training")),
+                        ("endless", Ic("m_endless"), () => Loc.T("tile_endless"), () => StartMode(GameMode.Endless, Difficulty.Easy)),
+                        ("timer", Ic("m_timer"), () => Loc.T("tile_timer"), () => ShowPage("difficulty")),
+                        ("demo", Ic("m_demo"), () => Loc.T("tile_demo"), () => StartMode(GameMode.SponsorDemo, Difficulty.Easy)));
+                    menu.Space(0.015f);
                     WeatherRow();
                     LanguageRow();
-                    menu.RowSized(0.07f, ("tracking", () => Loc.T("menu_tracking"), () => ShowPage("tracking")), ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate),
-                                         ("recenter", () => Loc.T("menu_recenter"), () => { AnchorMenu(HeadYaw()); ShowPage(Page); }));
-                    menu.Label(() => Loc.T(Live ? "menu_hint_xr" : "menu_hint_desktop"), 0.026f, 0.55f);
+                    menu.Space(0.015f);
+                    menu.TileRow(0.11f, ("tracking", Ic("a_tracking"), () => Loc.T("tile_tracking"), () => ShowPage("tracking")), ("recalibrate", Ic("a_recalibrate"), () => Loc.T("tile_recalibrate"), Recalibrate),
+                                         ("recenter", Ic("a_recenter"), () => Loc.T("tile_recenter"), () => { AnchorMenu(HeadYaw()); ShowPage(Page); }));
                     break;
                 case "training":
-                    menu.Label(() => Loc.T("training_title"), 0.036f, 0.7f, 0.03f);
-                    foreach (var ex in new[] { RI.Exercise.Distracted, RI.Exercise.EarlyRelease, RI.Exercise.Emergency })
-                    {
-                        var e = ex; string k = e == RI.Exercise.Distracted ? "inc_distracted" : e == RI.Exercise.EarlyRelease ? "inc_early" : "inc_emergency";
-                        menu.RowSized(0.105f, ("inc_" + e, () => $"{Loc.T(k)}\n<size=38>{Loc.T(k + "_desc")}</size>", () => StartTraining(e)));
-                    }
-                    menu.RowSized(0.105f, ("inc_Inaction", () => $"{Loc.T("inc_inaction")}\n<size=38>{Loc.T("inc_inaction_desc")}</size>", StartInactionDrill));
+                    menu.Label(() => Loc.T("training_title"), 0.034f, 0.7f, 0.02f);
+                    menu.TileRow(0.24f,
+                        ("inc_Distracted", Ic("i_distracted"), () => Wrap(Loc.T("inc_distracted"), 14), () => StartTraining(RI.Exercise.Distracted)),
+                        ("inc_EarlyRelease", Ic("i_early"), () => Wrap(Loc.T("inc_early"), 14), () => StartTraining(RI.Exercise.EarlyRelease)),
+                        ("inc_Emergency", Ic("i_emergency"), () => Wrap(Loc.T("inc_emergency"), 14), () => StartTraining(RI.Exercise.Emergency)),
+                        ("inc_Inaction", Ic("i_inaction"), () => Wrap(Loc.T("inc_inaction"), 14), StartInactionDrill));
+                    menu.Space(0.015f);
                     WeatherRow();
-                    menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
+                    menu.TileRow(0.075f, ("back", Ic("a_back"), null, () => ShowPage("main")));
                     break;
                 case "difficulty":
-                    menu.Label(() => Loc.T("menu_choose_difficulty"), 0.036f, 0.7f, 0.03f);
-                    foreach (var d in new[] { Difficulty.Easy, Difficulty.Medium, Difficulty.Hard })
+                    menu.Label(() => Loc.T("menu_choose_difficulty"), 0.034f, 0.7f, 0.02f);
+                    menu.TileRow(0.30f, new[] { Difficulty.Easy, Difficulty.Medium, Difficulty.Hard }.Select(d =>
                     {
-                        var dd = d;
-                        menu.RowSized(0.12f, (d.ToString(), () => $"{Loc.T("menu_" + dd.ToString().ToLower())}\n<size=40>{Loc.T("diff_" + dd.ToString().ToLower() + "_desc")}</size>", () => StartMode(GameMode.Timed, dd)));
-                    }
-                    menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
+                        var day = TimeOfDay.For(d); string k = d.ToString().ToLower();
+                        return (d.ToString(), Ic(TimeOfDay.Icon(day)), (Func<string>)(() => $"{Loc.T(TimeOfDay.NameKey(day))}\n<size=44><color=#9aa6b0>{Loc.T("diff_" + k + "_desc")}</color></size>"), (Action)(() => StartMode(GameMode.Timed, d)));
+                    }).ToArray());
+                    menu.TileRow(0.075f, ("back", Ic("a_back"), null, () => ShowPage("main")));
                     break;
                 case "pause":
-                    menu.Label(() => Loc.T("menu_pause"), 0.05f, 0.8f, 0.03f);
-                    menu.Row(("resume", () => Loc.T("menu_resume"), Resume));
-                    menu.Row(("restart", () => Loc.T("menu_restart"), Restart));
-                    menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
+                    menu.Label(() => Loc.T("menu_pause"), 0.045f, 0.8f, 0.02f);
+                    menu.TileRow(0.17f, ("resume", Ic("a_play"), () => Loc.T("menu_resume"), Resume), ("restart", Ic("a_restart"), () => Loc.T("menu_restart"), Restart), ("menu", Ic("a_home"), () => Loc.T("tile_menu"), ReturnToMenu));
                     if (Mode == GameMode.Endless || Mode == GameMode.Timed)
-                        menu.RowSized(0.07f, ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate), ("ambulance", () => Loc.T("menu_emergency_now"), () => { runner.Scheduler?.RequestEmergency(); Resume(); }));
-                    else menu.RowSized(0.07f, ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate));
+                        menu.TileRow(0.095f, ("recalibrate", Ic("a_recalibrate"), () => Loc.T("tile_recalibrate"), Recalibrate), ("ambulance", Ic("a_ambulance"), () => Loc.T("tile_ambulance"), () => { runner.Scheduler?.RequestEmergency(); Resume(); }));
+                    else menu.TileRow(0.095f, ("recalibrate", Ic("a_recalibrate"), () => Loc.T("tile_recalibrate"), Recalibrate));
                     WeatherRow();
                     LanguageRow();
                     break;
@@ -616,8 +651,7 @@ namespace TrafficDemo
                     menu.Label(() => Loc.T("inaction_reason"), 0.026f, 0.8f, 0.0f);
                     menu.Label(() => Wrap(Loc.T("inaction_advice"), 60), 0.026f, 0.95f, 0.02f);
                     menu.Label(() => Loc.T("res_cleared", s.Cleared) + "   ·   " + Loc.T("res_score", s.Score) + "   ·   " + Loc.T("res_survival", s.Elapsed) + "   ·   " + Loc.T("res_difficulty", Loc.T(Mode == GameMode.Training ? "mode_training" : "menu_" + Diff.ToString().ToLower())), 0.024f, 0.7f, 0.02f);
-                    menu.Row(("retry", () => Loc.T("menu_retry"), Restart));
-                    menu.RowSized(0.08f, ("menu", () => Loc.T("menu_main"), ReturnToMenu), ("practice", () => Loc.T("menu_practice"), StartInactionDrill));
+                    menu.TileRow(0.15f, ("retry", Ic("a_restart"), () => Loc.T("menu_retry"), Restart), ("menu", Ic("a_home"), () => Loc.T("tile_menu"), ReturnToMenu), ("practice", Ic("a_practice"), () => Loc.T("tile_practice"), StartInactionDrill));
                     break;
                 }
                 case "results":
@@ -627,7 +661,7 @@ namespace TrafficDemo
                     {
                         menu.Label(() => Loc.T("inc_inaction_clear_title"), 0.05f, 1f, 0.01f);
                         menu.Label(() => Wrap(Loc.T("inc_inaction_clear_advice"), 56), 0.028f, 0.95f, 0.02f);
-                        menu.Row(("retry", () => Loc.T("menu_retry"), Restart)); menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
+                        menu.TileRow(0.15f, ("retry", Ic("a_restart"), () => Loc.T("menu_retry"), Restart), ("menu", Ic("a_home"), () => Loc.T("tile_menu"), ReturnToMenu));
                         break;
                     }
                     bool debrief = s.EndCause != RI.Result.Running;
@@ -638,8 +672,7 @@ namespace TrafficDemo
                     if (debrief) menu.Label(() => Wrap(RI.Debrief.Advice(s.EndCause, Loc.Kit), 56), 0.028f, 0.95f, 0.02f);
                     menu.Label(() => Loc.T("res_elapsed", s.Elapsed) + (s.EndVehicles != "" ? "   ·   " + Loc.T("res_vehicles", s.EndVehicles) : "") + "   ·   " + Loc.T("res_weather", RI.Debrief.WeatherName(CurrentWeather, Loc.Kit)), 0.026f, 0.7f, 0.02f);
                     if (s.Scored) { menu.Label(() => Loc.T("res_score", s.Score), 0.06f, 1f, 0.0f); menu.Label(() => Loc.T("res_stats", s.Cleared, s.Trucks, s.Elapsed), 0.028f, 0.7f, 0.02f); }
-                    menu.Row(("retry", () => Loc.T("menu_retry"), Restart));
-                    menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
+                    menu.TileRow(0.15f, ("retry", Ic("a_restart"), () => Loc.T("menu_retry"), Restart), ("menu", Ic("a_home"), () => Loc.T("tile_menu"), ReturnToMenu));
                     break;
                 }
             }
@@ -651,16 +684,16 @@ namespace TrafficDemo
         void WeatherRow()
         {
             var all = new[] { RI.Weather.Sunny, RI.Weather.Cloudy, RI.Weather.Fog, RI.Weather.Rain, RI.Weather.Snow };
-            menu.RowSized(0.07f, all.Select(w => ("w_" + w, (Func<string>)(() => (CurrentWeather == w ? "● " : "") + RI.Debrief.WeatherName(w, Loc.Kit)), (Action)(() => { SetWeather(w); ShowPage(Page); }))).ToArray());
+            menu.TileRow(0.11f, all.Select(w => ("w_" + w, Ic("w_" + w.ToString().ToLower()), (Func<string>)null, (Action)(() => { SetWeather(w); ShowPage(Page); }))).ToArray());
             foreach (var b in menu.Buttons.Skip(menu.Buttons.Count - 5)) b.Selected = b.Id == "w_" + CurrentWeather;
         }
 
         void LanguageRow()
         {
-            menu.RowSized(0.08f,
-                ("en", () => (Loc.Current == Loc.Lang.EN ? "● " : "") + "English", () => Loc.Current = Loc.Lang.EN),
-                ("fr", () => (Loc.Current == Loc.Lang.FR ? "● " : "") + "Français", () => Loc.Current = Loc.Lang.FR),
-                ("nl", () => (Loc.Current == Loc.Lang.NL ? "● " : "") + "Nederlands", () => Loc.Current = Loc.Lang.NL));
+            menu.TileRow(0.11f,
+                ("en", Ic("flag_en"), (Func<string>)null, () => Loc.Current = Loc.Lang.EN),
+                ("fr", Ic("flag_fr"), null, () => Loc.Current = Loc.Lang.FR),
+                ("nl", Ic("flag_nl"), null, () => Loc.Current = Loc.Lang.NL));
             foreach (var b in menu.Buttons.Skip(menu.Buttons.Count - 3)) b.Selected = b.Id == Loc.Current.ToString().ToLower();
         }
 
@@ -686,7 +719,7 @@ namespace TrafficDemo
             {
                 hud.Clear(); hud.width = 0.9f;
                 sTut = Mode == GameMode.Tutorial ? "\n\n" : ""; // reserve three lines for the lesson text
-                hudMode = hud.Label(() => sMode, 0.03f, 0.65f, 0.0f);
+                hud.Icons(0.055f, () => sMode, Ic(ModeIcon()), () => icons ? icons.Get(Mode == GameMode.Timed || Mode == GameMode.Endless ? TimeOfDay.Icon(CurrentDay) : null) : null, () => icons ? icons.Get("w_" + CurrentWeather.ToString().ToLower()) : null);
                 hudScore = hud.Label(() => sScore, 0.06f, 1f, 0.0f);
                 sOrder = ""; hudOrder = hud.Label(() => sOrder, 0.032f, 1f, 0.01f + 0.032f * 1.3f); // room for the general-stop status line
                 sWarn = ""; hudWarn = hud.Label(() => sWarn, 0.034f, 1f, 0.034f * 1.3f); // two-line warnings (inaction) fit
@@ -700,9 +733,9 @@ namespace TrafficDemo
             Vector3 pos = new Vector3(hp.x, 0, hp.z) + Quaternion.Euler(0, yaw, 0) * Vector3.forward * 1.7f + Vector3.up * (hp.y - 0.25f);
             hud.transform.SetPositionAndRotation(pos, Quaternion.LookRotation(pos - hp));
             var s = Session;
-            sMode = $"{Loc.T(ModeKey())}{(Mode == GameMode.Timed ? "  ·  " + Loc.T("menu_" + Diff.ToString().ToLower()) : "")}  ·  {RI.Debrief.WeatherName(CurrentWeather, Loc.Kit)}  ·  {Loc.T(Live ? "input_live" : "input_rehearsal")}";
-            sScore = Mode == GameMode.Timed ? $"{s.Score}   <size=48>{Loc.T("hud_time")} {Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}</size>"
-                          : Mode == GameMode.Endless ? $"{s.Score}   <size=48>{Loc.T("hud_survived")} {s.Elapsed:0} s</size>"
+            sMode = Loc.T(Live ? "input_live" : "input_rehearsal");
+            sScore = Mode == GameMode.Timed ? $"{s.Score}   <size=56><color=#FFC61E>{Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}</color></size>"
+                          : Mode == GameMode.Endless ? $"{s.Score}   <size=56><color=#FFC61E>{(int)s.Elapsed / 60}:{(int)s.Elapsed % 60:00}</color></size>"
                           : Mode == GameMode.Training ? $"<size=44>{Loc.T(ExerciseKey())}</size>"
                           : $"<size=48>{s.Cleared} {Loc.T("hud_cleared")}</size>";
             sOrder = OrderText();
@@ -766,6 +799,7 @@ namespace TrafficDemo
             return sb.ToString().TrimEnd();
         }
 
+        string ModeIcon() => Mode switch { GameMode.Tutorial => "m_tutorial", GameMode.Endless => "m_endless", GameMode.Timed => "m_timer", GameMode.SponsorDemo => "m_demo", GameMode.Training => "m_training", _ => "m_demo" };
         public string ModeKey() => Mode switch { GameMode.Tutorial => "mode_tutorial", GameMode.Endless => "mode_endless", GameMode.Timed => "mode_timed", GameMode.SponsorDemo => "mode_demo", GameMode.Training => "mode_training", _ => "mode_menu" };
         public string OrderText()
         {

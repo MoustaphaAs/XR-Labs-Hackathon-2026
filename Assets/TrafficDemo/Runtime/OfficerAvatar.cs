@@ -24,7 +24,9 @@ namespace TrafficDemo
         public float neutralReturnTime = 0.3f;                         // s; fingers relax when tracking is lost
         public float wristLimitDeg = 85f;
         [Tooltip("Whole-body turn rate toward the torso heading (deg/s): pelvis, torso, feet and shoulders rotate together, before arm IK.")]
-        public float bodyTurnRate = 330f;
+        public float bodyTurnRate = 540f;
+        [Tooltip("Whole-body turn smoothing (s): eases into the new heading without lag on a quick pivot.")]
+        [Range(0.01f, 0.3f)] public float bodyTurnSmoothing = 0.07f;
         float visYaw; bool hasYaw;
         public float VisualYaw => visYaw;
 
@@ -150,7 +152,7 @@ namespace TrafficDemo
             // The torso heading comes from the calibrated wrist trackers (never the headset), held through pointing and one-arm
             // poses by the recognizer; the visual body follows it smoothly so a real quarter turn rotates feet, pelvis and shoulders.
             if (!hasYaw || dt <= 0f) { visYaw = p.bodyYaw; hasYaw = true; }
-            else visYaw = Mathf.MoveTowardsAngle(visYaw, p.bodyYaw, bodyTurnRate * dt);
+            else { float step = Mathf.DeltaAngle(visYaw, p.bodyYaw) * K(dt, bodyTurnSmoothing); visYaw = Mathf.Repeat(visYaw + Mathf.Clamp(step, -bodyTurnRate * dt, bodyTurnRate * dt), 360f); }
             var bodyRot = Quaternion.Euler(0, visYaw, 0);
             float eye = p.eyeHeight > 0.5f ? p.eyeHeight : p.headHeight;
             float scale = autoScale ? Mathf.Clamp((eye - p.shoulderDrop) / Mathf.Max(0.5f, modelShoulderY), 0.7f, 1.3f) : transform.localScale.y;
@@ -312,7 +314,7 @@ namespace TrafficDemo
             var c = g.Cal;
             var p = new Pose
             {
-                neck = g.Neck(f), bodyYaw = g.BodyYaw, headRot = f.Head.Rotation, headHeight = f.Head.Position.y, shoulderDrop = c.shoulderDrop,
+                neck = g.Neck(f), bodyYaw = g.AvatarYaw, headRot = f.Head.Rotation, headHeight = f.Head.Position.y, shoulderDrop = c.shoulderDrop,
                 eyeHeight = c.eyeHeight, armReach = c.calibrated || c.eyeHeight > 0 ? c.armReach : 0f,
             };
             Side(f, g, true, out p.leftValid, out p.leftHand, out p.leftFromTracker, out p.leftRotValid, out p.leftRot, out p.leftFingers);

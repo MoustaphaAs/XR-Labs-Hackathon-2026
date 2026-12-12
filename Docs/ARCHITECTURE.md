@@ -244,3 +244,25 @@ Note: the project's **Active Input Handling** was changed to "Input System Packa
   (controlled animation; the camera never moves), impact sound, dark fade, and the WASTED screen with reason, advice, cleared
   vehicles, score, survival time and difficulty (Retry, Main menu, Practise this scenario). *Supersedes* the 15 s gridlock loss for
   general stops (gridlock still applies to directional holds).
+
+## Update 4 (icon UI, time-of-day shifts, dense fog with ground mist, body pivot)
+
+Details and Inspector steps: [UPDATE4_SETUP.md](UPDATE4_SETUP.md).
+
+**New files:**
+- `UiIcons`, `IconBuilder`: generated PNG icons.
+- `TimeOfDay`: the three shifts.
+- `GroundMist` and the `TrafficDemo/Mist` shader.
+
+**Changed:**
+- `WorldPanel`: icon tiles, accent styling.
+- `GameDirector`: pages, HUD, day and mist wiring.
+- `RoadFx`: `SetDayLight`; fog density 0.058.
+- `GestureRecognizer`: optical-wrist baseline, persistent-heading acceptance, `AvatarYaw` head-follow.
+- `OfficerAvatar`: smoothed pivot to `AvatarYaw`.
+- `SpawnScheduler` and `Vehicle`: impatient drivers in the evening rush.
+
+**Superseded:**
+- Easy, Medium and Hard are now labelled Morning shift, Midday traffic and Evening rush. The `Difficulty` enum and button ids are unchanged.
+- The avatar body no longer uses `BodyYaw` directly: it uses `AvatarYaw`, which equals `BodyYaw` whenever a wrist baseline exists.
+- The fog preset is denser (0.045 to 0.058). The Update 3 fog test's "80 % clear at 10 m" becomes "65 % at 10 m, under 25 % at 25 m, under 2 % at 70 m".

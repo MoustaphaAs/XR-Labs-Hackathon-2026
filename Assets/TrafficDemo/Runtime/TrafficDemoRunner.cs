@@ -558,6 +558,8 @@ namespace TrafficDemo
                     cv.view.Signals(v.Turn, !Paused && Sim.Blinking(v), v.Emergency && v.Phase != VehiclePhase.Cleared && !Paused, Sim.Time);
                     // hard braking (near miss, sudden stop): horn, at most once per 4 s per vehicle
                     if (!Paused && cv.lastSpeed - v.Speed > Sim.MaxDecelOf(v) * Time.deltaTime * 0.8f && cv.lastSpeed > 5f && v.Phase == VehiclePhase.Approaching) cv.view.Horn(v.Id.GetHashCode(), Sim.Time);
+                    // impatient (evening rush) driver held for long: a honk now and then, never a move
+                    if (!Paused && v.Impatient && v.Waiting && v.WaitingSince >= 0 && Sim.Time - v.WaitingSince > 5 && (int)(Sim.Time - v.WaitingSince) % 7 == 5) cv.view.Horn(v.Id.GetHashCode() + 5, Sim.Time);
                     cv.lastSpeed = v.Speed;
                 }
                 bool sel = v.Id == Control.SelectedId, released = v.Id == Control.Policy.ReleasedVehicle;

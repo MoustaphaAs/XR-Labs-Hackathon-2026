@@ -99,6 +99,13 @@ namespace TrafficDemo
         public float aboveHeadEnter = 0.15f, aboveHeadStay = 0.08f;
         // Torso heading continuity: per-step change accepted from the wrist baseline, or any change the headset agrees with.
         public float torsoMaxStepDeg = 25f, torsoHeadAgreeDeg = 50f;
+        // A larger baseline change the head does not confirm is still accepted once it has held for this long and points within
+        // this angle of the head (a real turn made while the arms were in a held pose); a crossed-wrist baseline points behind.
+        public float baselinePersistTime = 0.5f, baselinePersistHeadDeg = 100f, baselinePersistDeg = 12f;
+        // Visual body (avatar) when no wrist baseline is usable (trackers lost, one-arm pose, pointing): it follows the headset
+        // once the head turns further than this from the body, like a real person whose shoulders follow the gaze.
+        public float bodyFollowHeadDeg = 65f;
+        public float bodySettleAfter = 1.0f, bodySettleRate = 45f;  // s without a baseline, then deg/s toward the gaze
         // Per-finger classification (sum of the three flexion angles, degrees) with hysteresis, and frames to confirm a hand pose.
         public float fingerExtendEnter = 44f, fingerExtendExit = 70f, fingerCurlEnter = 120f, fingerCurlExit = 100f;
         public int poseConfirmFrames = 3;
@@ -122,6 +129,10 @@ namespace TrafficDemo
         public string FingerPoseL = "-", FingerPoseR = "-", PointCandidate = "", LastNote = "";
         public bool TorsoConfident = true; public float HeadYawFromTorso; public bool WhistleHand; public string PalmCandidate = "";
         public float RawBaselineYaw = float.NaN;   // this step's wrist-baseline heading (NaN = not usable), for the rotation diagnostics
+        // Avatar body heading: the torso heading whenever the wrists give one, otherwise dragged by the headset beyond bodyFollowHeadDeg.
+        // Visual only: traffic orders use BodyYaw / BodyAxis, which a head turn never changes.
+        public float AvatarYaw; public bool AvatarFromHead; public bool BaselineOptical;
+        float baseCandYaw = float.NaN; double baseCandSince = -1, noBaselineSince = -1, lastTorsoT = -1;
         public readonly HandPoseClassifier HandL = new HandPoseClassifier(true), HandR = new HandPoseClassifier(false);
 
         string candidate = "neutral"; double candidateSince; double leftPoseAt = -1; string emittedFor = null; bool rearmedFlag;
@@ -133,7 +144,7 @@ namespace TrafficDemo
 
         public void ResetState(float yaw)
         {
-            BodyYaw = yaw; BodyAxis = Compass.AxisOfYaw(yaw); TorsoSrc = TorsoSource.Calibration;
+            BodyYaw = yaw; AvatarYaw = yaw; AvatarFromHead = false; baseCandYaw = float.NaN; baseCandSince = -1; noBaselineSince = -1; lastTorsoT = -1; BodyAxis = Compass.AxisOfYaw(yaw); TorsoSrc = TorsoSource.Calibration;
             candidate = AcceptedPose = RawPose = "neutral"; emittedFor = null; leftPoseAt = -1; torsoCandSince = -1;
             pointId = null; palmHist.Clear(); fingersLostSince = -1; HandL.Reset(); HandR.Reset();
             whistleSince = -1; whistleArmed = true; palmSince = -1; palmId = null; palmArmed = true;
@@ -145,6 +156,7 @@ namespace TrafficDemo
         public Vector3 BodyRight => Quaternion.Euler(0, BodyYaw, 0) * Vector3.right;
         public Vector3 Neck(BodyFrame f) { var hf = Flat(f.Head.Rotation * Vector3.forward); return f.Head.Position + Vector3.down * Cal.shoulderDrop - hf * 0.06f; }
         public Vector3 Shoulder(BodyFrame f, bool left) => Neck(f) + BodyRight * (left ? -Cal.shoulderHalfWidth : Cal.shoulderHalfWidth);
+        static Vector3 OpticalWrist(HandJoints j) => j.P != null && j.Has(HandJoint.Wrist) ? j.P[HandJoint.Wrist] : j.Wrist;
         public Vector3 Hand(BodyFrame f, bool left)
         {
             var t = left ? f.LeftTracker : f.RightTracker;
@@ -268,9 +280,11 @@ namespace TrafficDemo
             {
                 yaw = Compass.YawOf(Flat(f.Chest.Rotation * Vector3.forward)) - Cal.chestYawOffset; s = TorsoSource.ChestTracker;
             }
-            else if (LeftTrackerValid && RightTrackerValid && !aimed && !oneArm)
+            else if (!aimed && !oneArm && ((LeftTrackerValid && RightTrackerValid) || (LeftJointsValid && RightJointsValid)))
             {
-                Vector3 hl = Hand(f, true), hr = Hand(f, false);
+                // wrist trackers first; bare hands (no trackers) use the optical wrists while both hands are seen
+                BaselineOptical = !(LeftTrackerValid && RightTrackerValid);
+                Vector3 hl = BaselineOptical ? OpticalWrist(f.LeftJoints) : Hand(f, true), hr = BaselineOptical ? OpticalWrist(f.RightJoints) : Hand(f, false);
                 Vector3 nk = Neck(f);
                 if (Mathf.Abs((hl - nk).magnitude - (hr - nk).magnitude) > Cfg.asymmetricReach) { LastNote = "torso: one-sided reach ignored"; hl = hr; } // forces the baseline check to fail
                 Vector3 b = Flat(hr - hl);
@@ -280,12 +294,28 @@ namespace TrafficDemo
                     RawBaselineYaw = y;
                     bool continuous = Mathf.Abs(Mathf.DeltaAngle(y, BodyYaw)) <= Cfg.torsoMaxStepDeg;
                     bool headAgrees = Mathf.Abs(Mathf.DeltaAngle(y, headYaw)) <= Cfg.torsoHeadAgreeDeg;
-                    if (continuous || headAgrees) { yaw = y; s = TorsoSource.HandsBaseline; }
-                    else LastNote = "torso: crossed/swapped hands rejected";
+                    if (continuous || headAgrees) { yaw = y; s = TorsoSource.HandsBaseline; baseCandYaw = float.NaN; }
+                    else
+                    {
+                        if (float.IsNaN(baseCandYaw) || Mathf.Abs(Mathf.DeltaAngle(y, baseCandYaw)) > Cfg.baselinePersistDeg) { baseCandYaw = y; baseCandSince = t; }
+                        if (t - baseCandSince >= Cfg.baselinePersistTime && Mathf.Abs(Mathf.DeltaAngle(y, headYaw)) <= Cfg.baselinePersistHeadDeg)
+                        { yaw = y; s = TorsoSource.HandsBaseline; baseCandYaw = float.NaN; LastNote = "torso: new heading held, accepted"; }
+                        else LastNote = "torso: crossed/swapped hands rejected";
+                    }
                 }
             }
             if (yaw != null) { BodyYaw = Mathf.Repeat(yaw.Value, 360f); TorsoSrc = s; }
             else if (TorsoSrc == TorsoSource.ChestTracker || TorsoSrc == TorsoSource.HandsBaseline) { TorsoSrc = TorsoSource.Held; TorsoHeldSince = t; }
+            float stepDt = lastTorsoT < 0 ? 0f : Mathf.Clamp((float)(t - lastTorsoT), 0f, 0.1f); lastTorsoT = t;
+            if (yaw != null) { AvatarYaw = BodyYaw; AvatarFromHead = false; noBaselineSince = -1; }
+            else
+            {   // no usable baseline this step: the shoulders follow the gaze once the head turns past the free range,
+                // and after a while without any baseline they settle behind the gaze (trackers lost, a long one-arm pose)
+                if (noBaselineSince < 0) noBaselineSince = t;
+                float d = Mathf.DeltaAngle(AvatarYaw, headYaw);
+                if (Mathf.Abs(d) > Cfg.bodyFollowHeadDeg) { AvatarYaw = Mathf.Repeat(AvatarYaw + d - Mathf.Sign(d) * Cfg.bodyFollowHeadDeg, 360f); AvatarFromHead = true; }
+                else if (t - noBaselineSince > Cfg.bodySettleAfter && Mathf.Abs(d) > 1f) { AvatarYaw = Mathf.Repeat(Mathf.MoveTowardsAngle(AvatarYaw, headYaw, Cfg.bodySettleRate * stepDt), 360f); AvatarFromHead = true; }
+            }
 
             // traffic axis: only from a heading held within torsoStableDeg for torsoStableTime (a turn in progress changes nothing)
             bool stable = false;

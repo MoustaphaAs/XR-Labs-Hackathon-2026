@@ -118,9 +118,11 @@ namespace TrafficDemo.Tests
             yield return Wait(4f);
             float k = RenderSettings.fogDensity;
             float Vis(float m) => Mathf.Exp(-(k * m) * (k * m));
-            Assert.Greater(Vis(10f), 0.8f, "nearby vehicles stay clear");
-            Assert.That(Vis(35f), Is.InRange(0.05f, 0.6f), "35 m clearly reduced");
-            Assert.Less(Vis(70f), 0.05f, "distant buildings fade out");
+            // Update 4 supersedes the Update 3 target (80 % clear at 10 m): dense smoky fog, cars at the stop line still recognisable
+            Assert.Greater(Vis(10f), 0.65f, "vehicles at the stop line stay recognisable");
+            Assert.Less(Vis(25f), 0.25f, "25 m is dense fog");
+            Assert.That(Vis(35f), Is.InRange(0.005f, 0.3f), "35 m mostly hidden");
+            Assert.Less(Vis(70f), 0.02f, "distant buildings fade out");
             Assert.IsNotNull(r.spectatorCamera.GetComponent<FogScale>());
             r.CloseLogs();
         }
