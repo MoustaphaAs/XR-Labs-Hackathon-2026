@@ -36,6 +36,7 @@ Material:
     - _Contrast: 1.1
     - _Cutoff: 0.5
     - _Emission: 1
+    - _Saturation: 1
     - _Tint: 1
     m_Colors:
     - _Color: {r: 1, g: 1, b: 1, a: 1}

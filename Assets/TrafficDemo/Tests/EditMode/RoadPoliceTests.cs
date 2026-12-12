@@ -183,7 +183,7 @@ namespace TrafficDemo.Tests
             Run(10f);
             Assert.IsTrue(P.Sim.Collisions.Count >= 1, "running the stop into crossing traffic must collide: " + string.Join(" ", P.Sim.Events.Select(e => $"{e.Time:0.0}:{e.Kind}:{e.VehicleId}:{e.Detail}")));
             Assert.AreEqual(GameState.Results, G.State);
-            Assert.IsFalse(G.Won); Assert.AreEqual("end_collision", G.EndKey);
+            Assert.IsFalse(G.Won); Assert.AreEqual("end_distracted", G.EndKey, "expansion: the contact is classified from the pair's facts"); Assert.AreEqual(RoadIncidents.Result.DistractedCrash, G.EndCause);
             string detail = G.EndDetail; Run(3f);
             Assert.AreEqual(detail, G.EndDetail, "one terminal result per run");
         }

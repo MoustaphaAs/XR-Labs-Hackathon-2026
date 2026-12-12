@@ -1,6 +1,6 @@
 # TrafficControlVR: Road Police XR (XR Labs Hackathon)
 
-**The game** (`Assets/TrafficDemo/Scenes/RoadPoliceCity.unity`): you stand at the centre of the real city junction from `FilesGameJam.zip` and direct traffic with your body. Monochrome city, vehicles, officer and interface. World-space menu with Tutorial, Endless, Timer (Easy / Medium / Hard), the original six-beat sponsor demo, and English / French / Dutch. Hand ray + pinch in the headset; mouse and keys on the desktop.
+**The game** (`Assets/TrafficDemo/Scenes/RoadPoliceCity.unity`): you stand at the centre of the real city junction from `FilesGameJam.zip` and direct traffic with your body. Full colour city, vehicles, officer and hands. World-space menu with Tutorial, **Incident training** (distracted driver, early release, emergency priority), Endless, Timer (Easy / Medium / Hard), the original six-beat sponsor demo, five weathers (Sunny, Cloudy, Fog, Rain, Snow) and English / French / Dutch. Cars turn left and right with indicators; hatchbacks, sedans, SUVs, vans, 12 m trucks and ambulances with sirens; crashes break the vehicles apart and end the run with an explanation. The expansion kit lives in `Assets/RoadIncidentKit` (see Docs/ARCHITECTURE.md, Expansion). Hand ray + pinch in the headset; mouse and keys on the desktop.
 
 | Read | For |
 |---|---|

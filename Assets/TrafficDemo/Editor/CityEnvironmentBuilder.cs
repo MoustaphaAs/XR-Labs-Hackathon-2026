@@ -100,7 +100,7 @@ namespace TrafficDemo.EditorTools
             var m = AssetDatabase.LoadAssetAtPath<Material>(path);
             if (m == null) { m = new Material(Shader.Find("TrafficDemo/Mono")); AssetDatabase.CreateAsset(m, path); }
             m.shader = Shader.Find("TrafficDemo/Mono");
-            if (glass) { m.SetColor("_Color", new Color(0.32f, 0.32f, 0.34f)); m.SetTexture("_MainTex", null); }
+            if (glass) { m.SetColor("_Color", new Color(0.30f, 0.38f, 0.46f)); m.SetTexture("_MainTex", null); }
             else if (tex != "") { m.SetTexture("_MainTex", AssetDatabase.LoadAssetAtPath<Texture2D>($"{TexDir}/{tex}")); m.SetColor("_Color", Color.white); }
             else { m.SetTexture("_MainTex", null); m.SetColor("_Color", new Color(gray, gray, gray)); }
             bool cut = e != null && e.alpha != "";

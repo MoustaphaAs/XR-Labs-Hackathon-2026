@@ -4,6 +4,7 @@ using System.Linq;
 using UnityEditor;
 using UnityEditor.SceneManagement;
 using UnityEngine;
+using RI = RoadIncidents;
 
 namespace TrafficDemo.EditorTools
 {
@@ -17,6 +18,7 @@ namespace TrafficDemo.EditorTools
         public const string LightScene = Root + "/Scenes/RoadPoliceCity_Light.unity";
         const string ConfigPath = Root + "/Config/RoadPoliceGame.asset";
         const string MonoDir = Root + "/Materials/Mono";
+        const string OfficerDir = Root + "/Materials/Officer";
         const string Male13 = Root + "/Models/Officer/Male_13.fbx", StartPlank = Root + "/Models/Officer/StartPlank.fbx";
         const int LayerFP = 8, LayerTP = 9;
         public static bool FirstPersonStartPlank = false;
@@ -53,32 +55,31 @@ namespace TrafficDemo.EditorTools
             var scene = EditorSceneManager.NewScene(NewSceneSetup.EmptyScene, NewSceneMode.Single);
             var cfg = Config();
             var sim = cfg.city;
-            Color fog = new Color(0.70f, 0.70f, 0.70f);
+            Color fog = new Color(0.74f, 0.85f, 0.91f), sky = new Color(0.49f, 0.75f, 0.92f);
 
-            // ---- light and atmosphere (monochrome: grey sky, grey fog that hides the cut edge of the city) ----
-            var sun = new GameObject("Sun").AddComponent<Light>(); sun.type = LightType.Directional; sun.intensity = 1.15f;
-            sun.transform.rotation = Quaternion.Euler(48, -35, 0); sun.color = Color.white;
+            // ---- light and atmosphere (full colour; the Weather object drives sun, ambient, sky and fog at run time) ----
+            var sun = new GameObject("Sun").AddComponent<Light>(); sun.type = LightType.Directional; sun.intensity = 1.25f;
+            sun.transform.rotation = Quaternion.Euler(48, -35, 0); sun.color = new Color(1f, 0.92f, 0.81f);
             sun.shadows = light ? LightShadows.Hard : LightShadows.Soft; sun.shadowStrength = 0.75f; sun.shadowBias = 0.04f; sun.shadowNormalBias = 0.3f;
-            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Trilight;
-            RenderSettings.ambientSkyColor = new Color(0.62f, 0.62f, 0.62f); RenderSettings.ambientEquatorColor = new Color(0.50f, 0.50f, 0.50f); RenderSettings.ambientGroundColor = new Color(0.28f, 0.28f, 0.28f);
+            RenderSettings.ambientMode = UnityEngine.Rendering.AmbientMode.Flat; RenderSettings.ambientLight = new Color(0.54f, 0.53f, 0.50f);
             RenderSettings.skybox = null; RenderSettings.fog = true; RenderSettings.fogMode = FogMode.Linear; RenderSettings.fogColor = fog;
             RenderSettings.fogStartDistance = light ? 45f : 60f; RenderSettings.fogEndDistance = light ? 115f : 165f;
 
             var env = ((GameObject)PrefabUtility.InstantiatePrefab(city, scene)).transform; env.name = light ? "City (light)" : "City";
             var ground = GameObject.CreatePrimitive(PrimitiveType.Plane); ground.name = "Horizon ground"; UnityEngine.Object.DestroyImmediate(ground.GetComponent<Collider>());
             ground.transform.position = new Vector3(0, -0.05f, 0); ground.transform.localScale = Vector3.one * 60f; ground.isStatic = true;
-            ground.GetComponent<Renderer>().sharedMaterial = Mono("Ground", 0.30f); ground.GetComponent<Renderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            ground.GetComponent<Renderer>().sharedMaterial = Paint("Ground", new Color(0.33f, 0.32f, 0.30f)); ground.GetComponent<Renderer>().shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
 
             // ---- cameras ----
             var officer = new GameObject("Officer").transform;
             var rig = new GameObject("XR Rig").transform;
             var camGo = new GameObject("Head Camera"); camGo.tag = "MainCamera"; camGo.transform.SetParent(rig); camGo.transform.localPosition = new Vector3(0, 1.7f, 0);
             var cam = camGo.AddComponent<Camera>(); cam.nearClipPlane = 0.05f; cam.farClipPlane = light ? 125f : 175f; cam.stereoTargetEye = StereoTargetEyeMask.Both;
-            cam.clearFlags = CameraClearFlags.SolidColor; cam.backgroundColor = fog; cam.cullingMask = ~(1 << LayerTP);
+            cam.clearFlags = CameraClearFlags.SolidColor; cam.backgroundColor = sky; cam.cullingMask = ~(1 << LayerTP);
             camGo.AddComponent<AudioListener>();
             var spec = new GameObject("Spectator Camera").AddComponent<Camera>();
             spec.stereoTargetEye = StereoTargetEyeMask.None; spec.depth = 1; spec.farClipPlane = 400f; spec.nearClipPlane = 0.05f; spec.fieldOfView = 55f;
-            spec.clearFlags = CameraClearFlags.SolidColor; spec.backgroundColor = fog; spec.cullingMask = ~(1 << LayerFP);
+            spec.clearFlags = CameraClearFlags.SolidColor; spec.backgroundColor = sky; spec.cullingMask = ~(1 << LayerFP);
             var sv = spec.gameObject.AddComponent<SpectatorView>(); sv.officer = officer; sv.includeEyes = true;
             sv.overviewOffset = new Vector3(0f, 24f, -44f); sv.overviewLook = new Vector3(0f, 0f, 6f); // down the south street: the corners are built up
             sv.topDownHeight = 82f; sv.orbitRadius = 40f; sv.orbitHeight = 72f; sv.behindDistance = 8f; sv.behindHeight = 4.5f;
@@ -89,7 +90,11 @@ namespace TrafficDemo.EditorTools
             runner.carModels = TrafficSceneBuilder.ModelPaths.Select(p => AssetDatabase.LoadAssetAtPath<GameObject>(p)).ToArray();
             runner.baseMaterial = TrafficSceneBuilder.MatAsset("Base", Color.white);
             runner.lineMaterial = TrafficSceneBuilder.MatAsset("Line", Color.white, "Sprites/Default");
-            runner.monoMaterial = Mono("Base", 1f); runner.glowMaterial = Mono("Glow", 1f, 1f);
+            runner.monoMaterial = Mono("Base", 1f); runner.glowMaterial = Mono("Glow", 1f, 1f); runner.fullColour = true;
+            // lit colour template for the expansion's vehicle bodies, lamps and debris: Standard with emission on (black), so the
+            // emission variant is in the build; the plain Standard variant comes from the Base material
+            var paintTemplate = AssetAt(MonoDir + "/PaintGlow.mat", () => new Material(Shader.Find("Standard")), m => { m.color = Color.white; m.EnableKeyword("_EMISSION"); m.SetColor("_EmissionColor", Color.black); m.globalIlluminationFlags = MaterialGlobalIlluminationFlags.None; });
+            runner.paintTemplate = paintTemplate;
             runner.officer = officer; runner.rigCamera = cam; runner.spectatorCamera = spec;
             var liveType = Type.GetType("TrafficDemo.XR.LiveXRInputSource, TrafficDemo.XR");
             if (liveType != null)
@@ -117,6 +122,17 @@ namespace TrafficDemo.EditorTools
             director.cursorL = new GameObject("Hand Ray L").AddComponent<RayCursor>(); director.cursorR = new GameObject("Hand Ray R").AddComponent<RayCursor>();
             director.lineMaterial = runner.lineMaterial;
 
+            // ---- expansion: weather, cloud cover, incident training (unit-scale world root at the junction centre) ----
+            var fx = new GameObject("Weather").AddComponent<RI.RoadFx>();
+            fx.sun = sun; fx.weatherAnchor = camGo.transform; fx.viewCamera = cam; fx.initial = RI.Weather.Sunny;
+            fx.densityFloor = 1.73f / cam.farClipPlane;          // fog reaches ~95 % at the far plane: no visible cut edge
+            fx.particleScale = light ? 0.45f : 1f;               // Focus 3 particle budget
+            var clouds = new GameObject("Cloud cover").AddComponent<SkyClouds>(); clouds.weather = fx; clouds.material = runner.lineMaterial;
+            var incRoot = new GameObject("Incident Training"); incRoot.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity); incRoot.transform.localScale = Vector3.one;
+            var inc = incRoot.AddComponent<RI.IncidentSession>();
+            inc.environmentFx = fx; inc.vehicleMaterial = paintTemplate; inc.viewer = camGo.transform; inc.tickInUpdate = false; inc.showWorldBoard = false;
+            director.weather = fx; director.incidents = inc;
+
             string path = light ? LightScene : FullScene;
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             EditorSceneManager.SaveScene(scene, path);
@@ -141,7 +157,7 @@ namespace TrafficDemo.EditorTools
             foreach (var r in go.GetComponentsInChildren<Renderer>(true))
             {
                 if (r.name.Contains("EyeOcclusion") || r.name.Contains("TearLine")) { r.enabled = false; continue; }
-                r.sharedMaterials = r.sharedMaterials.Select(m => overrideMat ? overrideMat : Mono("Officer_" + Category(m ? m.name : ""), Value(Category(m ? m.name : ""), firstPerson))).ToArray();
+                r.sharedMaterials = r.sharedMaterials.Select(m => overrideMat ? overrideMat : OfficerColour(Category(m ? m.name : ""))).ToArray();
                 r.shadowCastingMode = overrideMat ? UnityEngine.Rendering.ShadowCastingMode.Off : UnityEngine.Rendering.ShadowCastingMode.On;
                 if (firstPerson && Array.IndexOf(HeadParts, r.name) >= 0) r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly; // no head inside the camera
                 if (r is SkinnedMeshRenderer s) s.updateWhenOffscreen = true; // IK moves the hands far outside the bind-pose bounds
@@ -163,7 +179,7 @@ namespace TrafficDemo.EditorTools
             if (m.Contains("boot")) return "Boots";
             if (m.Contains("pant")) return "Pants";
             if (m.Contains("shirt")) return "Shirt";
-            if (m == "material_001") return "Vest";
+            if (m == "material_001" || m.Contains("defaultmaterial")) return "Vest"; // Vest mesh and its outer shell (AttachVelcro_Low_0)
             if (m == "material.001") return "Body";   // Start Plank: one material for the whole first-person body
             return "Gear";
         }
@@ -172,6 +188,44 @@ namespace TrafficDemo.EditorTools
             "Skin" => 0.70f, "Hair" => 0.08f, "Eye" => 0.30f, "Teeth" => 0.80f, "Tongue" => 0.40f, "Tag" => 0.95f,
             "Boots" => 0.07f, "Pants" => 0.20f, "Shirt" => 0.36f, "Vest" => 0.14f, "Body" => 0.34f, _ => 0.25f
         };
+
+        // Officer uniform colours. The officer FBX files carry no images, so each slot gets a small albedo baked once with the
+        // expansion's ColourBake (PNG asset, Android override) and a white-tinted material: the colour lives in the texture.
+        static Color OfficerTintOf(string cat) => cat switch
+        {
+            "Skin" => RI.ColourBake.OfficerTint("skin"), "Hair" => RI.ColourBake.OfficerTint("hair"), "Vest" => RI.ColourBake.OfficerTint("vest"),
+            "Shirt" => RI.ColourBake.OfficerTint("shirt"), "Pants" => RI.ColourBake.OfficerTint("pants"), "Boots" => RI.ColourBake.OfficerTint("boots"),
+            "Eye" => new Color(0.30f, 0.22f, 0.15f), "Teeth" => new Color(0.92f, 0.89f, 0.80f), "Tongue" => new Color(0.70f, 0.33f, 0.33f),
+            "Tag" => new Color(0.92f, 0.92f, 0.90f), "Body" => RI.ColourBake.OfficerTint("pants"), _ => new Color(0.17f, 0.19f, 0.22f)
+        };
+        static Material OfficerColour(string cat)
+        {
+            Directory.CreateDirectory(OfficerDir);
+            string png = $"{OfficerDir}/Officer_{cat}.png";
+            if (!File.Exists(png))
+            {
+                var tex = RI.ColourBake.Albedo(null, OfficerTintOf(cat), "Officer_" + cat, 8);
+                File.WriteAllBytes(png, tex.EncodeToPNG()); UnityEngine.Object.DestroyImmediate(tex);
+                AssetDatabase.ImportAsset(png);
+            }
+            var ti = (TextureImporter)AssetImporter.GetAtPath(png);
+            if (!ti.isReadable || ti.mipmapEnabled || !ti.GetPlatformTextureSettings("Android").overridden)
+            {
+                ti.sRGBTexture = true; ti.mipmapEnabled = false; ti.maxTextureSize = 32; ti.filterMode = FilterMode.Bilinear; ti.isReadable = true; // 8x8: readable for colour checks
+                ti.SetPlatformTextureSettings(new TextureImporterPlatformSettings { name = "Android", overridden = true, maxTextureSize = 32, format = TextureImporterFormat.RGBA32 });
+                ti.SaveAndReimport();
+            }
+            var albedo = AssetDatabase.LoadAssetAtPath<Texture2D>(png);
+            return AssetAt($"{OfficerDir}/Officer_{cat}.mat", () => new Material(Shader.Find("TrafficDemo/Mono")), m =>
+            {
+                m.SetTexture("_MainTex", albedo); m.SetColor("_Color", Color.white); m.SetFloat("_Saturation", 1f); m.SetFloat("_Emission", 0f); m.enableInstancing = true;
+            });
+        }
+
+        static Material Paint(string name, Color c) => AssetAt($"{MonoDir}/{name}.mat", () => new Material(Shader.Find("TrafficDemo/Mono")), m =>
+        {
+            m.SetColor("_Color", c); m.SetFloat("_Saturation", 1f); m.SetFloat("_Emission", 0f); m.enableInstancing = true;
+        });
 
         static Material Mono(string name, float value, float emission = 0f) => AssetAt($"{MonoDir}/{name}.mat", () => new Material(Shader.Find("TrafficDemo/Mono")), m =>
         {

@@ -2,7 +2,8 @@
   "name": "TrafficDemo.Runtime",
   "rootNamespace": "TrafficDemo",
   "references": [
-    "Unity.InputSystem"
+    "Unity.InputSystem",
+    "RoadIncidents"
   ],
   "autoReferenced": true
 }

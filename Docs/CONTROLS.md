@@ -54,6 +54,18 @@ Rehearsal keys move a synthetic officer. Orders still come from the gesture reco
 | F1 | help panel |
 | F2 | diagnostics |
 | F3 | hand skeleton overlay |
+| J | Endless / Timer: send an ambulance now (also in the pause menu) |
+| Y | next weather (Sunny, Cloudy, Fog, Rain, Snow; also in the main, incident and pause menus) |
+
+## Incident training (main menu > Incident training)
+
+Three replayable exercises in the real city; Retry or Main menu on the result screen. Each starts with a 3-second GET READY: the vehicles hold still, your gestures already count (from time zero), and no blocked time accumulates.
+
+| Exercise | Lose | Clear (desktop keys / gestures) |
+|---|---|---|
+| 1 Distracted driver | do nothing: the blue car missed your earlier stop and hits the crossing truck | within about 2 s: `W` whistle, `2` arm up again, or `G` palm stop at the blue car |
+| 2 Early release | `P` then `K` (point at the blue car, beckon) right away, during GET READY, while the truck is still in the crossing | wait until the truck's rear has cleared (about 11 s after GET READY), then `P`, `K` |
+| 3 Emergency priority | leave the ambulance stopped for 5.00 s (the HUD counts the blocked time and the time left) | `2` (stop the other road), then `P` at the ambulance and `K`; or `3`/`B` so its road is open and the crossing road stopped |
 
 ## Test plan on the desktop
 
@@ -61,4 +73,6 @@ Rehearsal keys move a synthetic officer. Orders still come from the gesture reco
 2. **Tutorial**: W three times (lesson 1), 2 three times with 1 in between (lesson 2), 3 then 5 then wait 1 s then B, three times (lesson 3), P then K three times (lesson 4), G three times (palm stop).
 3. **Timer > Hard**: let it run. Use 2/3/4/B to stop roads, P+K to release single cars, W when a `(!) DISTRACTED` car appears. Leave one road stopped: after 8 s its board counts down, after 15 s the run ends with the gridlock result.
 4. **Endless**: traffic density and trucks increase every minute until a loss.
-5. **Six-beat sponsor demo**: the original six beats, unchanged.
+5. **Six-beat sponsor demo**: the original six beats, straight through, unchanged.
+6. **Incident training**: each exercise once lost and once cleared (table above); change the weather between runs.
+7. **Ambulance in a scored run**: Timer > Medium, press `J`; stop the crossing road and wave the ambulance through within 5 s.

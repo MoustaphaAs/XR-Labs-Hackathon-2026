@@ -71,6 +71,17 @@ A step that cannot be met times out with a warning (for example no trackers -> b
 | L02 | cover a tracker / switch one off | HUD "TRACKER LOST: arm orders off"; no arm order until it returns |
 | N01 | scratch your head, adjust the headset, reach for something | no order |
 
+## Expansion (colour, weather, traffic, incidents)
+
+- [ ] Colours look right in both eyes: city textures, officer vest (yellow), shirt (light blue), trousers (navy), skin, hands.
+- [ ] Each weather from the menu: rain streaks and snowflakes around you in both eyes, no flicker; menus stay readable in fog.
+- [ ] Frame rate in Rain and Snow during Timer Hard (tracking page). Particles are already reduced to 45 % on Focus 3.
+- [ ] Siren: comes from the ambulance's direction and follows it; stops after it clears and on Return to menu.
+- [ ] Turning cars: amber indicators visible from the officer's position before the car enters; cars curve without crossing kerbs.
+- [ ] A crash: pieces fly briefly and stop; nothing passes through you; the result screen explains what happened.
+- [ ] Incident training with real gestures: each exercise lost once and cleared once.
+- [ ] Turn your whole body 90 degrees with arms down: the first-person feet and body turn with you; turning only your head does not.
+
 ## Bare hands versus trackers mounted
 
 Run the same 10 points and pinches twice and fill in:

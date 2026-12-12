@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using UnityEngine;
+using RI = RoadIncidents;
 
 namespace TrafficDemo
 {
@@ -15,6 +16,9 @@ namespace TrafficDemo
         public WorldPanel menu, hud;
         public RayCursor cursorL, cursorR;
         public Material lineMaterial;
+        [Header("Expansion")]
+        public RI.RoadFx weather;
+        public RI.IncidentSession incidents;
 
         public GameSession Session { get; } = new GameSession();
         public TutorialController Tutorial { get; } = new TutorialController();
@@ -36,6 +40,14 @@ namespace TrafficDemo
         HandSkeletonOverlay overlay; public bool SkeletonOverlay { get => overlay && overlay.enabled; set { if (overlay) overlay.SetVisible(value); } }
         Vector3 rayDirL = Vector3.forward, rayDirR = Vector3.forward; float fps = 60f; string afterCalibration = "main"; int shownStatusLines = -1;
         public PinchDetector PinchLeft => pinchL; public PinchDetector PinchRight => pinchR;
+        // incident training
+        public RI.Exercise Exercise { get; private set; }
+        public Vehicle Proxy { get; private set; }     // stand-in for the targeted driver A in the selection system (never moved by the sim)
+        public RI.Weather CurrentWeather { get; private set; } = RI.Weather.Sunny;
+        bool trackingHold; int incidentFinishedCount;
+        public const float IncidentReadySeconds = 3f;   // get ready: vehicles hold still, gestures are live and count from time zero
+        public float ReadyLeft { get; private set; }
+        public int IncidentFinishedCount => incidentFinishedCount;
 
         void Awake()
         {
@@ -53,9 +65,27 @@ namespace TrafficDemo
             Loc.Changed += () => { ShowPage(Page); RefreshHud(true); };
             if (ghost) ghost.gameObject.SetActive(false);
             overlay = new GameObject("Hand Skeleton Overlay").AddComponent<HandSkeletonOverlay>(); overlay.Init(lineMaterial, runner.Mono(1f, 1f)); overlay.SetVisible(false);
+            runner.SimStepped += OnSimStep;
+            RI.ImpactBlocks.KeepClearOf = runner.rigCamera ? runner.rigCamera.transform : null; RI.ImpactBlocks.KeepClearRadius = 4f; // crash pieces stay 4 m from the player
+            if (incidents) { incidents.tickInUpdate = false; incidents.showWorldBoard = false; incidents.Finished += OnIncidentFinished; } // subscribed exactly once
+            int saved = 0; try { saved = PlayerPrefs.GetInt("roadpolice.weather", 0); } catch { }
+            SetWeather((RI.Weather)Mathf.Clamp(saved, 0, 4));
         }
 
-        void OnDestroy() { if (runner) runner.OrderProcessed -= OnOrder; }
+        void OnDestroy()
+        {
+            if (runner) { runner.OrderProcessed -= OnOrder; runner.SimStepped -= OnSimStep; }
+            if (incidents) incidents.Finished -= OnIncidentFinished;
+        }
+
+        // ---------------- weather ----------------
+        public void SetWeather(RI.Weather w)
+        {
+            CurrentWeather = w;
+            if (weather) weather.SetWeather(w); // visual and audible only: braking and gesture thresholds are unchanged
+            try { PlayerPrefs.SetInt("roadpolice.weather", (int)w); } catch { }
+            if (runner && runner.Pipeline != null) runner.Sim.Log("weather", null, w.ToString());
+        }
 
         void Start()
         {
@@ -72,7 +102,8 @@ namespace TrafficDemo
         SimConfig CityConfig(bool rehearsalBehaviour)
         {
             var c = JsonUtility.FromJson<SimConfig>(JsonUtility.ToJson(config.city)); // copy: runs never edit the asset
-            if (rehearsalBehaviour) { c.courtesyEnabled = true; c.reactionDelayMin = c.reactionDelayMax = -1f; }
+            if (rehearsalBehaviour) { c.courtesyEnabled = true; c.reactionDelayMin = c.reactionDelayMax = -1f; c.turnShare = 0f; c.releaseTrustsOfficer = false; } // the straight-through sponsor demo
+            else { c.turnShare = config.rules.turnShare; c.releaseTrustsOfficer = true; }
             return c;
         }
 
@@ -86,6 +117,8 @@ namespace TrafficDemo
         // ---------------- modes ----------------
         public void StartMode(GameMode m, Difficulty d)
         {
+            if (m == GameMode.Training) { StartTraining(Exercise); return; }
+            if (incidents) incidents.Exit(); RemoveProxy();
             Mode = m; Diff = d; runner.Scheduler = null; runner.Session = Session;
             switch (m)
             {
@@ -99,6 +132,7 @@ namespace TrafficDemo
                     runner.Scheduler = new SpawnScheduler(runner.seed, config.rules, m, d); break;
             }
             Session.Start(m, d, runner.Sim);
+            runner.Sim.Log("weather", null, CurrentWeather.ToString());
             runner.Paused = false;
             if (m == GameMode.Tutorial) Tutorial.Restart();
             if (ghost) ghost.gameObject.SetActive(m == GameMode.Tutorial);
@@ -122,12 +156,13 @@ namespace TrafficDemo
         public void Pause()
         {
             if (State != GameState.Playing) return;
-            Session.Pause(); runner.Paused = true; AnchorMenu(HeadYaw()); ShowPage("pause");
+            Session.Pause(); runner.Paused = true; if (incidents) incidents.Pause(true); AnchorMenu(HeadYaw()); ShowPage("pause");
         }
-        public void Resume() { if (State != GameState.Paused) return; Session.Resume(); runner.Paused = false; ShowPage(""); }
+        public void Resume() { if (State != GameState.Paused) return; Session.Resume(); runner.Paused = false; if (incidents && !trackingHold) incidents.Pause(false); ShowPage(""); }
         public void Restart() { if (Mode != GameMode.None) StartMode(Mode, Diff); }
         public void ReturnToMenu()
         {
+            if (incidents) incidents.Exit(); RemoveProxy(); trackingHold = false;
             Mode = GameMode.None; runner.Scheduler = null; runner.Session = null; Session.State = GameState.Menu;
             runner.Configure(CityConfig(false), config.seed, false); StageMenuTraffic(); runner.Paused = true;
             if (ghost) ghost.gameObject.SetActive(false);
@@ -137,7 +172,87 @@ namespace TrafficDemo
         void OnOrder(Order o, bool ok)
         {
             if (Mode == GameMode.Tutorial) Tutorial.OnOrder(o, ok);
+            if (Mode == GameMode.Training && ok) { var e = IncidentInput(o); if (e != RI.InputEvent.None) { runner.Sim.Log("incident_input", Proxy?.Id, $"{o};event={e}"); incidents.Command(e); } }
         }
+
+        // ---------------- incident training (the expansion's three deterministic exercises in the real city) ----------------
+        public void StartTraining(RI.Exercise ex)
+        {
+            if (!incidents) return;
+            Exercise = ex; Mode = GameMode.Training; Diff = Difficulty.Easy; trackingHold = false;
+            runner.Scheduler = null; runner.Session = Session; runner.autoSpawn = false;
+            var cfg = CityConfig(false); cfg.turnShare = 0f;
+            runner.Configure(cfg, config.seed, false);               // empty junction: ordinary spawning and scoring suspended
+            if (ghost) ghost.gameObject.SetActive(false);
+            Session.Start(GameMode.Training, Difficulty.Easy, runner.Sim);
+            // the officer already holds every road (distracted: the earlier stop the driver missed; early release: the waiting car)
+            if (ex != RI.Exercise.Emergency) runner.Control.Apply(Order.Of(OrderKind.GeneralStop, "incident setup"), runner.Sim.Time, runner.Sim);
+            incidents.language = Loc.Kit; incidents.viewer = runner.rigCamera ? runner.rigCamera.transform : incidents.viewer;
+            incidents.Begin(ex); ReadyLeft = IncidentReadySeconds;
+            var a = incidents.Model.A;
+            var p = new VehicleProfile { Kind = a.Kind, Length = (float)a.Spec.Length, Width = (float)a.Spec.Width, Emergency = a.Kind == RI.VehicleClass.Ambulance };
+            Proxy = runner.Sim.Spawn(Compass.FromKit(a.Path.From), p, -1, 0f, 0f, ex == RI.Exercise.Distracted);
+            Proxy.External = true; Proxy.Clock = null; SyncProxy();
+            runner.Sim.Log("incident_start", Proxy.Id, $"exercise={ex};weather={CurrentWeather}");
+            runner.Paused = false;
+            ShowPage(""); RefreshHud(true);
+            if (spec && !Live && spec.current == SpectatorView.View.Eyes) spec.Set(SpectatorView.View.Officer);
+        }
+
+        // Validated gesture orders -> the exercise's input events. Only A is the targeted driver.
+        public RI.InputEvent IncidentInput(Order o)
+        {
+            if (!incidents || incidents.Model == null || Proxy == null) return RI.InputEvent.None;
+            switch (o.Kind)
+            {
+                case OrderKind.Whistle: return RI.InputEvent.Whistle;
+                case OrderKind.GeneralStop: return RI.InputEvent.AllStop;
+                case OrderKind.PalmStop: return o.VehicleId == Proxy.Id ? RI.InputEvent.StopTarget : RI.InputEvent.None;
+                case OrderKind.Beckon: return runner.Control.Policy.ReleasedVehicle == Proxy.Id ? RI.InputEvent.Release : RI.InputEvent.None;
+                case OrderKind.Directional:
+                case OrderKind.BodyAxis:
+                    // stopping A's road repeats the stop; opening it releases A (emergency: it also holds the conflicting road)
+                    if (runner.Control.Policy.StopAxis == Compass.AxisOf(Proxy.From)) return RI.InputEvent.AllStop;
+                    return Exercise == RI.Exercise.Emergency ? RI.InputEvent.DirectPriority : RI.InputEvent.Release;
+            }
+            return RI.InputEvent.None;
+        }
+
+        void OnSimStep(float dt)
+        {
+            if (Mode != GameMode.Training || !incidents || incidents.Model == null) return;
+            // tracking interruption: the exercise waits (no active seconds) until the headset tracks again
+            bool lost = Live && !runner.Recognizer.HeadValid;
+            if (lost != trackingHold) { trackingHold = lost; incidents.Pause(lost); }
+            if (ReadyLeft > 0f) { ReadyLeft = Mathf.Max(0f, ReadyLeft - dt); SyncProxy(); return; } // the exercise clock has not started
+            incidents.Step(dt); // exactly once per active simulation step; no-op while paused or finished
+            SyncProxy();
+        }
+
+        void SyncProxy()
+        {
+            if (Proxy == null || !incidents || incidents.Model == null) return;
+            var a = incidents.Model.A; var sim = runner.Sim;
+            Proxy.S = sim.Cfg.spawnDistance + (float)a.Front; Proxy.Speed = (float)a.Speed; Proxy.Waiting = a.Speed < 0.05;
+            Proxy.Phase = a.Front < -sim.Cfg.boxHalf ? VehiclePhase.Approaching : a.Cleared ? VehiclePhase.Cleared : VehiclePhase.Entered;
+            bool distracted = Exercise == RI.Exercise.Distracted && !incidents.Model.Warned && incidents.Model.Outcome == RI.Result.Running;
+            Proxy.Distracted = distracted; Proxy.MissedVersion = distracted ? 0 : -1; Proxy.Perceived = runner.Control.Policy;
+            if (Proxy.Phase == VehiclePhase.Cleared) RemoveProxy();
+        }
+
+        void RemoveProxy() { if (Proxy != null && runner.Pipeline != null) runner.Sim.Vehicles.Remove(Proxy); Proxy = null; }
+
+        void OnIncidentFinished(RI.Result r)
+        {
+            incidentFinishedCount++;
+            if (Mode != GameMode.Training) return;
+            runner.Paused = true; // freeze traffic, gestures and spawning; head tracking, menus and UI stay live
+            var m = incidents.Model;
+            runner.Sim.Log("incident_end", Proxy?.Id, $"result={r};t={m.Elapsed:0.00};blocked={m.Wait.Seconds:0.00};weather={CurrentWeather}");
+            Session.Elapsed = m.Elapsed;
+            Session.End(r == RI.Result.Clear, "inc_" + r, "", r, $"{Kind(m.A.Kind)} / {Kind(m.B.Kind)}");
+        }
+        static string Kind(RI.VehicleClass k) => k.ToString();
 
         // ---------------- tutorial staging (controlled traffic) ----------------
         void StageLesson(TutorialController.Lesson l)
@@ -254,6 +369,7 @@ namespace TrafficDemo
             }
             if (overlay && overlay.enabled && f != null && g != null) overlay.Show(f, g);
             TickGhost(Time.deltaTime);
+            if (runner.spectatorCamera && runner.rigCamera) runner.spectatorCamera.backgroundColor = runner.rigCamera.backgroundColor; // the weather's sky in both views
             if (spec)
             {
                 HeadPose(out var hp, out var hr); spec.eyePos = hp; spec.eyeRot = hr;
@@ -288,6 +404,8 @@ namespace TrafficDemo
                 if ((DeskInput.Down(KeyCode.Return) || DeskInput.Down(KeyCode.KeypadEnter)) && menu.Hover != null) Click(menu.Hover);
             }
             if (Mode == GameMode.Tutorial && State == GameState.Playing && DeskInput.Down(KeyCode.Tab)) Tutorial.Skip();
+            if (DeskInput.Down(KeyCode.J) && !Live && State == GameState.Playing && runner.Scheduler != null) runner.Scheduler.RequestEmergency(); // jury: ambulance now
+            if (DeskInput.Down(KeyCode.Y) && !Live) SetWeather((RI.Weather)(((int)CurrentWeather + 1) % 5));                         // next weather
         }
 
         // Mouse (desktop) and hand ray + pinch (headset). Menu pinches never reach the traffic pipeline.
@@ -366,15 +484,25 @@ namespace TrafficDemo
                     menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
                     break;
                 case "main":
-                    menu.Label(() => Loc.T("subtitle"), 0.034f, 0.7f, 0.04f);
-                    menu.Row(("tutorial", () => Loc.T("menu_tutorial"), () => StartMode(GameMode.Tutorial, Difficulty.Easy)));
-                    menu.Row(("endless", () => Loc.T("menu_endless"), () => StartMode(GameMode.Endless, Difficulty.Easy)));
-                    menu.Row(("timer", () => Loc.T("menu_timer") + "  ›", () => ShowPage("difficulty")));
+                    menu.Label(() => Loc.T("subtitle"), 0.034f, 0.7f, 0.02f);
+                    menu.RowSized(0.085f, ("tutorial", () => Loc.T("menu_tutorial"), () => StartMode(GameMode.Tutorial, Difficulty.Easy)), ("training", () => Loc.T("menu_training") + "  ›", () => ShowPage("training")));
+                    menu.RowSized(0.085f, ("endless", () => Loc.T("menu_endless"), () => StartMode(GameMode.Endless, Difficulty.Easy)), ("timer", () => Loc.T("menu_timer") + "  ›", () => ShowPage("difficulty")));
                     menu.Row(("demo", () => Loc.T("menu_demo"), () => StartMode(GameMode.SponsorDemo, Difficulty.Easy)));
+                    WeatherRow();
                     LanguageRow();
                     menu.RowSized(0.07f, ("tracking", () => Loc.T("menu_tracking"), () => ShowPage("tracking")), ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate),
                                          ("recenter", () => Loc.T("menu_recenter"), () => { AnchorMenu(HeadYaw()); ShowPage(Page); }));
                     menu.Label(() => Loc.T(Live ? "menu_hint_xr" : "menu_hint_desktop"), 0.026f, 0.55f);
+                    break;
+                case "training":
+                    menu.Label(() => Loc.T("training_title"), 0.036f, 0.7f, 0.03f);
+                    foreach (var ex in new[] { RI.Exercise.Distracted, RI.Exercise.EarlyRelease, RI.Exercise.Emergency })
+                    {
+                        var e = ex; string k = e == RI.Exercise.Distracted ? "inc_distracted" : e == RI.Exercise.EarlyRelease ? "inc_early" : "inc_emergency";
+                        menu.RowSized(0.115f, ("inc_" + e, () => $"{Loc.T(k)}\n<size=38>{Loc.T(k + "_desc")}</size>", () => StartTraining(e)));
+                    }
+                    WeatherRow();
+                    menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
                     break;
                 case "difficulty":
                     menu.Label(() => Loc.T("menu_choose_difficulty"), 0.036f, 0.7f, 0.03f);
@@ -390,16 +518,23 @@ namespace TrafficDemo
                     menu.Row(("resume", () => Loc.T("menu_resume"), Resume));
                     menu.Row(("restart", () => Loc.T("menu_restart"), Restart));
                     menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
-                    menu.RowSized(0.07f, ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate));
+                    if (Mode == GameMode.Endless || Mode == GameMode.Timed)
+                        menu.RowSized(0.07f, ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate), ("ambulance", () => Loc.T("menu_emergency_now"), () => { runner.Scheduler?.RequestEmergency(); Resume(); }));
+                    else menu.RowSized(0.07f, ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate));
+                    WeatherRow();
                     LanguageRow();
                     break;
                 case "results":
                 {
                     var s = Session;
-                    menu.Label(() => Loc.T(s.Won ? "res_victory" : "res_gameover"), 0.06f, 1f, 0.01f);
-                    menu.Label(() => Loc.T(s.EndKey, s.EndKey == "end_collision" ? s.EndDetail : Loc.Road(s.EndDetail)), 0.034f, 0.75f, 0.02f);
-                    menu.Label(() => Loc.T("res_score", s.Score), 0.07f, 1f, 0.0f);
-                    menu.Label(() => Loc.T("res_stats", s.Cleared, s.Trucks, s.Elapsed), 0.03f, 0.7f, 0.03f);
+                    bool debrief = s.EndCause != RI.Result.Running;
+                    menu.Label(() => Loc.T(s.Won ? "res_victory" : "res_gameover"), 0.05f, 1f, 0.0f);
+                    // the expansion's debrief: what happened, what the player did wrong and how to prevent it (EN / FR / NL)
+                    if (debrief) menu.Label(() => RI.Debrief.Title(s.EndCause, Loc.Kit), 0.045f, 1f, 0.01f);
+                    if (Mode != GameMode.Training && Loc.Has(s.EndKey)) menu.Label(() => Loc.T(s.EndKey, s.EndKey.StartsWith("end_collision") || s.EndKey == "end_distracted" || s.EndKey == "end_early_release" ? s.EndDetail : Loc.Road(s.EndDetail)), 0.032f, 0.75f, 0.01f);
+                    if (debrief) menu.Label(() => Wrap(RI.Debrief.Advice(s.EndCause, Loc.Kit), 56), 0.028f, 0.95f, 0.02f);
+                    menu.Label(() => Loc.T("res_elapsed", s.Elapsed) + (s.EndVehicles != "" ? "   ·   " + Loc.T("res_vehicles", s.EndVehicles) : "") + "   ·   " + Loc.T("res_weather", RI.Debrief.WeatherName(CurrentWeather, Loc.Kit)), 0.026f, 0.7f, 0.02f);
+                    if (s.Scored) { menu.Label(() => Loc.T("res_score", s.Score), 0.06f, 1f, 0.0f); menu.Label(() => Loc.T("res_stats", s.Cleared, s.Trucks, s.Elapsed), 0.028f, 0.7f, 0.02f); }
                     menu.Row(("retry", () => Loc.T("menu_retry"), Restart));
                     menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
                     break;
@@ -408,6 +543,13 @@ namespace TrafficDemo
             if (Live && runner.Recognizer != null && !runner.Recognizer.LeftJointsValid && !runner.Recognizer.RightJointsValid && page != "calibration" && page != "tracking")
                 menu.Label(() => Loc.T("tracking_lost"), 0.03f, 1f);
             menu.Finish();
+        }
+
+        void WeatherRow()
+        {
+            var all = new[] { RI.Weather.Sunny, RI.Weather.Cloudy, RI.Weather.Fog, RI.Weather.Rain, RI.Weather.Snow };
+            menu.RowSized(0.07f, all.Select(w => ("w_" + w, (Func<string>)(() => (CurrentWeather == w ? "● " : "") + RI.Debrief.WeatherName(w, Loc.Kit)), (Action)(() => { SetWeather(w); ShowPage(Page); }))).ToArray());
+            foreach (var b in menu.Buttons.Skip(menu.Buttons.Count - 5)) b.Selected = b.Id == "w_" + CurrentWeather;
         }
 
         void LanguageRow()
@@ -445,6 +587,7 @@ namespace TrafficDemo
                 hudScore = hud.Label(() => sScore, 0.06f, 1f, 0.0f);
                 hudOrder = hud.Label(() => sOrder, 0.032f, 1f, 0.01f);
                 hudWarn = hud.Label(() => sWarn, 0.034f, 1f, 0.0f);
+                if (Mode == GameMode.Training) sTut = "\n";
                 hudTut = hud.Label(() => sTut, 0.03f, 0.9f, 0.01f);
                 hud.RowSized(0.065f, ("pause", () => Loc.T("menu_pause_btn") + "  ‖", Pause));
                 hud.Finish(); hudBuilt = true;
@@ -454,14 +597,17 @@ namespace TrafficDemo
             Vector3 pos = new Vector3(hp.x, 0, hp.z) + Quaternion.Euler(0, yaw, 0) * Vector3.forward * 1.7f + Vector3.up * (hp.y - 0.25f);
             hud.transform.SetPositionAndRotation(pos, Quaternion.LookRotation(pos - hp));
             var s = Session;
-            sMode = $"{Loc.T(ModeKey())}{(Mode == GameMode.Timed ? "  ·  " + Loc.T("menu_" + Diff.ToString().ToLower()) : "")}  ·  {Loc.T(Live ? "input_live" : "input_rehearsal")}";
+            sMode = $"{Loc.T(ModeKey())}{(Mode == GameMode.Timed ? "  ·  " + Loc.T("menu_" + Diff.ToString().ToLower()) : "")}  ·  {RI.Debrief.WeatherName(CurrentWeather, Loc.Kit)}  ·  {Loc.T(Live ? "input_live" : "input_rehearsal")}";
             sScore = Mode == GameMode.Timed ? $"{s.Score}   <size=48>{Loc.T("hud_time")} {Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}</size>"
                           : Mode == GameMode.Endless ? $"{s.Score}   <size=48>{Loc.T("hud_survived")} {s.Elapsed:0} s</size>"
+                          : Mode == GameMode.Training ? $"<size=44>{Loc.T(ExerciseKey())}</size>"
                           : $"<size=48>{s.Cleared} {Loc.T("hud_cleared")}</size>";
             sOrder = OrderText();
-            sWarn = s.WarningKey != "" ? "!  " + WarningText() : TrackingWarning();
-            hudWarn.color = Color.white * (0.6f + 0.4f * Mathf.Abs(Mathf.Sin(Time.time * 6f)));
-            sTut = Mode == GameMode.Tutorial ? TutorialText() : "";
+            string w = CurrentWarning();
+            sWarn = w != "" ? "!  " + w : TrackingWarning();
+            float sev = WarningSeverity();
+            hudWarn.color = Color.Lerp(new Color(1f, 0.85f, 0.3f), new Color(1f, 0.25f, 0.2f), sev) * (0.6f + 0.4f * Mathf.Abs(Mathf.Sin(Time.time * (6f + 8f * sev))));
+            sTut = Mode == GameMode.Tutorial ? TutorialText() : Mode == GameMode.Training ? Wrap(Loc.T(ExerciseKey().Replace("inc_", "inc_hint_")), 44) : "";
             hud.Refresh();
         }
 
@@ -516,7 +662,7 @@ namespace TrafficDemo
             return sb.ToString().TrimEnd();
         }
 
-        public string ModeKey() => Mode switch { GameMode.Tutorial => "mode_tutorial", GameMode.Endless => "mode_endless", GameMode.Timed => "mode_timed", GameMode.SponsorDemo => "mode_demo", _ => "mode_menu" };
+        public string ModeKey() => Mode switch { GameMode.Tutorial => "mode_tutorial", GameMode.Endless => "mode_endless", GameMode.Timed => "mode_timed", GameMode.SponsorDemo => "mode_demo", GameMode.Training => "mode_training", _ => "mode_menu" };
         public string OrderText()
         {
             var p = runner.Control.Policy;
@@ -527,7 +673,40 @@ namespace TrafficDemo
         {
             var s = Session; if (s.WarningKey == "") return "";
             var parts = s.WarningArg.Split('|');
-            return s.WarningKey == "warn_gridlock" ? Loc.T("warn_gridlock", Loc.Road(parts[0]), parts.Length > 1 ? parts[1] : "") : Loc.T("warn_queue", Loc.Road(parts[0]));
+            string P(int i) => parts.Length > i ? parts[i] : "";
+            return s.WarningKey switch
+            {
+                "warn_gridlock" => Loc.T("warn_gridlock", Loc.Road(P(0)), P(1)),
+                "warn_emergency" => Loc.T("warn_emergency", Loc.Road(P(0))),
+                "warn_emergency_blocked" => Loc.T("warn_emergency_blocked", Loc.Road(P(0)), P(1), P(2)),
+                _ => Loc.T("warn_queue", Loc.Road(P(0)))
+            };
+        }
+
+        public string ExerciseKey() => Exercise == RI.Exercise.Distracted ? "inc_distracted" : Exercise == RI.Exercise.EarlyRelease ? "inc_early" : "inc_emergency";
+
+        // The one warning shown in the headset HUD and on the jury screen: emergency clock > session warnings > distracted approach.
+        public string CurrentWarning()
+        {
+            if (Mode == GameMode.Training && incidents && incidents.Model != null && incidents.Model.Outcome == RI.Result.Running)
+            {
+                var m = incidents.Model;
+                if (ReadyLeft > 0f) return Loc.T("inc_ready", Mathf.CeilToInt(ReadyLeft));
+                if (Exercise == RI.Exercise.Emergency)
+                    return m.Wait.Seconds > 0 ? Loc.T("warn_emergency_blocked", Loc.Road(Compass.FromKit(m.A.Path.From).ToString()), m.Wait.Seconds.ToString("0.00"), (RI.BlockedClock.Limit - m.Wait.Seconds).ToString("0.00"))
+                                              : Loc.T("warn_emergency", Loc.Road(Compass.FromKit(m.A.Path.From).ToString()));
+                if (Exercise == RI.Exercise.Distracted && !m.Warned) return Loc.T("warn_distracted", Loc.Road(Compass.FromKit(m.A.Path.From).ToString()));
+                return "";
+            }
+            if (Session.WarningKey != "") return WarningText();
+            if (State == GameState.Playing && runner.Pipeline != null)
+                foreach (var v in runner.Sim.Vehicles) if (v.RunningStop && v.Phase == VehiclePhase.Approaching) return Loc.T("warn_distracted", Loc.Road(v.From.ToString()));
+            return "";
+        }
+        public float WarningSeverity()
+        {
+            if (Mode == GameMode.Training && incidents && incidents.Model != null) return (float)(incidents.Model.Wait.Seconds / RI.BlockedClock.Limit);
+            return Session.WarningSeverity;
         }
         public string TutorialText()
         {
@@ -551,14 +730,21 @@ namespace TrafficDemo
             {
                 var r = new Rect(W * 0.5f - 230 * k, m + 92 * k, 460 * k, 64 * k); Fill(r, new Color(0.04f, 0.04f, 0.05f, 0.85f));
                 var s = Session;
-                string main = Mode == GameMode.Timed ? $"{s.Score}    {Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}" : Mode == GameMode.Endless ? $"{s.Score}    {s.Elapsed:0} s" : $"{s.Cleared}";
+                string main = Mode == GameMode.Timed ? $"{s.Score}    {Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}" : Mode == GameMode.Endless ? $"{s.Score}    {s.Elapsed:0} s" : Mode == GameMode.Training ? Loc.T(ExerciseKey()) : $"{s.Cleared}";
                 GUI.Label(new Rect(r.x, r.y + 2 * k, r.width, 40 * k), main, sBig);
                 GUI.Label(new Rect(r.x, r.y + 40 * k, r.width, 20 * k), $"<color=#9a9a9a>{Loc.T(ModeKey())}{(Mode == GameMode.Timed ? " · " + Loc.T("menu_" + Diff.ToString().ToLower()) : "")}  ·  {Loc.T("hud_score")} / {(Mode == GameMode.Timed ? Loc.T("hud_time") : Loc.T("hud_cleared"))}</color>", sSmall);
-                if (s.WarningKey != "")
+                string warn = State == GameState.Playing ? CurrentWarning() : "";
+                if (warn != "")
                 {
-                    float a = 0.55f + 0.45f * Mathf.Abs(Mathf.Sin(Time.unscaledTime * 6f));
-                    var wr = new Rect(W * 0.5f - 300 * k, r.yMax + 8 * k, 600 * k, 40 * k); Fill(wr, new Color(a, a, a, 0.95f));
-                    GUI.Label(wr, $"<color=#000000>!  {WarningText()}</color>", sMid);
+                    float sev = WarningSeverity(), a = 0.55f + 0.45f * Mathf.Abs(Mathf.Sin(Time.unscaledTime * (6f + 8f * sev)));
+                    var wr = new Rect(W * 0.5f - 320 * k, r.yMax + 8 * k, 640 * k, (sev > 0 ? 54 : 40) * k);
+                    Fill(wr, Color.Lerp(new Color(1f, 0.80f, 0.20f), new Color(0.95f, 0.15f, 0.12f), sev) * new Color(a, a, a, 1f));
+                    GUI.Label(wr, $"<color=#000000>!  {warn}</color>", sev > 0 ? sBig : sMid);
+                }
+                if (Mode == GameMode.Training && State == GameState.Playing)
+                {
+                    var tr = new Rect(W * 0.5f - 360 * k, Screen.height - m - 80 * k, 720 * k, 60 * k); Fill(tr, new Color(0.04f, 0.04f, 0.05f, 0.85f));
+                    GUI.Label(tr, $"<size={Mathf.RoundToInt(16 * k)}>{Loc.T(ExerciseKey().Replace("inc_", "inc_hint_"))}</size>", sMid);
                 }
                 if (Mode == GameMode.Tutorial)
                 {

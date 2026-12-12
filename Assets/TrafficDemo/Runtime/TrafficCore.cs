@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using RI = RoadIncidents;
 
 namespace TrafficDemo
 {
@@ -17,6 +18,10 @@ namespace TrafficDemo
         // Belgium drives on the right: the approach on a driver's right-hand side.
         public static Approach RightOf(Approach a) => (Approach)(((int)a + 3) % 4); // N->W, E->N, S->E, W->S
         public static Approach LeftOf(Approach a) => (Approach)(((int)a + 1) % 4);  // the approach that has `a` on its right
+        public static Approach Opposite(Approach a) => (Approach)(((int)a + 2) % 4);
+        // Same compass meaning in both enums: the road a vehicle comes FROM.
+        public static RI.Approach Kit(Approach a) => a switch { Approach.North => RI.Approach.North, Approach.East => RI.Approach.East, Approach.South => RI.Approach.South, _ => RI.Approach.West };
+        public static Approach FromKit(RI.Approach a) => a switch { RI.Approach.North => Approach.North, RI.Approach.East => Approach.East, RI.Approach.South => Approach.South, _ => Approach.West };
 
         public static Vector3 FromDir(Approach a) => a switch
         {
@@ -113,6 +118,10 @@ namespace TrafficDemo
         public bool courtesyEnabled = true;  // the 10 s courtesy rule: rehearsal only, never in scored or training modes
         public bool distractedIgnoreCrossTraffic = true; // a driver who missed the officer's stop also does not look at cross traffic
         public int seed = 1;
+        // Expansion (city game modes; the defaults keep the straight-through rehearsal and sponsor demo).
+        public float turnShare = 0f;              // share of scheduled trips that turn left or right
+        public bool releaseTrustsOfficer = false; // a beckoned driver trusts the officer and does not check cross traffic (early release has consequences)
+        public float lateralAccel = 2.5f;         // m/s^2 comfortable cornering
 
         // Lane geometry of the real City_1_Map junction (measured from the top-down render, Logs/TrafficDemo/photos/top_60m_full.png):
         // 14 m roads, zebra 11.0-14.5 m from the centre, stop bar at 15.75 m, outer lane centre 5.25 m from the road axis.
@@ -128,10 +137,24 @@ namespace TrafficDemo
     [Serializable]
     public struct VehicleProfile
     {
-        public bool Truck; public float Length, Width, Cruise, Accel, ComfortDecel, MaxDecel, MinGap;
+        public bool Truck, Emergency; public RI.VehicleClass Kind; public float Length, Width, Cruise, Accel, ComfortDecel, MaxDecel, MinGap;
         public static VehicleProfile Car(float length) => new VehicleProfile { Length = length, Width = 1.8f };   // other fields: SimConfig
-        public static VehicleProfile BoxTruck => new VehicleProfile { Truck = true, Length = 9.6f, Width = 2.5f, Cruise = 7.5f, Accel = 0.9f, ComfortDecel = 2.0f, MaxDecel = 4.0f, MinGap = 3.5f };
+        // The expansion's 12 m box truck (replaces the old 9.6 m one): slow to accelerate and to brake.
+        public static VehicleProfile BoxTruck => new VehicleProfile { Truck = true, Kind = RI.VehicleClass.BoxTruck, Length = 12f, Width = 2.52f, Cruise = 7.5f, Accel = 1.3f, ComfortDecel = 1.8f, MaxDecel = 3.3f, MinGap = 3.5f };
+        // Per-trip profile from the expansion's vehicle classes; the cruise speed is sampled once per trip (random01).
+        public static VehicleProfile FromClass(RI.VehicleClass k, double random01)
+        {
+            var s = RI.VehicleSpec.Get(k); bool truck = k == RI.VehicleClass.BoxTruck;
+            return new VehicleProfile
+            {
+                Kind = k, Truck = truck, Emergency = k == RI.VehicleClass.Ambulance, Length = (float)s.Length, Width = (float)s.Width,
+                Cruise = (float)s.Cruise(random01), Accel = (float)s.Accel, ComfortDecel = (float)(s.Brake * 0.55), MaxDecel = (float)s.Brake, MinGap = truck ? 3.5f : -1f
+            };
+        }
     }
+
+    // One contact between two actual footprints, with the causal facts of that pair.
+    public struct CollisionRecord { public double Time; public string A, B; public RI.VehicleClass KindA, KindB; public RI.Result Cause; public Vector3 Point; }
 
     public enum VehiclePhase { Approaching, Entered, Cleared }
 
@@ -154,11 +177,16 @@ namespace TrafficDemo
         public bool Distracted;            // misses the next officer stop until whistled at or palm-stopped
         public int MissedVersion = -1;     // policy version this driver failed to notice (runs it)
         public bool RunningStop => Distracted && MissedVersion >= 0;
+        // expansion
+        public RI.VehicleClass Kind; public RI.Turn Turn; public RI.Route Path; public double SpawnTime;
+        public bool Emergency; public RI.BlockedClock Clock; public bool EmergencyExpired;
+        public bool External;          // driven from outside (incident training proxy): never moved or collided here
+        public bool PrematureRelease;  // entered on an officer release while conflicting traffic occupied its path
     }
 
     public struct SimEvent { public double Time; public string Kind; public string VehicleId; public string Detail; }
 
-    // Deterministic, engine-free traffic model. Straight-through movements only.
+    // Deterministic, engine-free traffic model. Straight, left and right routes on the expansion's route geometry.
     public sealed class TrafficSim
     {
         public readonly SimConfig Cfg;
@@ -173,7 +201,32 @@ namespace TrafficDemo
         readonly System.Random rng;
         public int SpawnBlocked;           // spawn attempts that found the queue at the spawn boundary
 
-        public TrafficSim(SimConfig cfg, TrafficController control) { Cfg = cfg; Control = control; rng = new System.Random(cfg.seed); }
+        public readonly List<CollisionRecord> CollisionLog = new List<CollisionRecord>();
+        readonly bool[,] conflicts = new bool[12, 12];
+
+        public TrafficSim(SimConfig cfg, TrafficController control) { Cfg = cfg; Control = control; rng = new System.Random(cfg.seed); BuildConflicts(); }
+
+        static int RouteIndex(Approach a, RI.Turn t) => (int)a * 3 + (int)t;
+        // Two routes conflict when their swept centre lines come within 2.6 m inside the junction area (crossings and merges).
+        void BuildConflicts()
+        {
+            float area = Cfg.boxHalf + Cfg.crosswalkWidth + 1f;
+            var pts = new List<Vector2>[12];
+            for (int a = 0; a < 4; a++) for (int t = 0; t < 3; t++)
+            {
+                var r = new RI.Route(Compass.Kit((Approach)a), (RI.Turn)t, Cfg.laneOffset, false); var l = new List<Vector2>();
+                for (double q = -area - 2; q <= r.ExitS(area + 2); q += 0.4) { var p = r.At(q); if (Math.Abs(p.X) <= area && Math.Abs(p.Z) <= area) l.Add(new Vector2((float)p.X, (float)p.Z)); }
+                pts[RouteIndex((Approach)a, (RI.Turn)t)] = l;
+            }
+            for (int i = 0; i < 12; i++) for (int j = 0; j < 12; j++)
+            {
+                if (i / 3 == j / 3) continue; // same approach: queued, not crossing
+                bool c = false;
+                foreach (var p in pts[i]) { foreach (var q in pts[j]) if ((p - q).sqrMagnitude < 2.6f * 2.6f) { c = true; break; } if (c) break; }
+                conflicts[i, j] = c;
+            }
+        }
+        public bool RoutesConflict(Vehicle a, Vehicle b) => a.From != b.From && conflicts[RouteIndex(a.From, a.Turn), RouteIndex(b.From, b.Turn)];
 
         public float CruiseOf(Vehicle v) => v.Cruise > 0 ? v.Cruise : Cfg.cruiseSpeed;
         public float AccelOf(Vehicle v) => v.Accel > 0 ? v.Accel : Cfg.accel;
@@ -190,26 +243,35 @@ namespace TrafficDemo
         public float StopLineS => Cfg.spawnDistance - Cfg.boxHalf - Cfg.crosswalkWidth - Cfg.stopLineGap;
         public float CrosswalkStartS => Cfg.spawnDistance - Cfg.boxHalf - Cfg.crosswalkWidth;
         public float DespawnS => Cfg.spawnDistance + Cfg.exitDistance;
+        public float DespawnOf(Vehicle v) => Cfg.spawnDistance + (float)v.Path.ExitS(Cfg.exitDistance);
         public float BoxEntryS => Cfg.spawnDistance - Cfg.boxHalf;
-        public float BoxExitS(Vehicle v) => Cfg.spawnDistance + Cfg.boxHalf + v.Length;
+        // Rear bumper past the far edge of the box along the vehicle's own route (straight: the old value).
+        public float BoxExitS(Vehicle v) => Cfg.spawnDistance + (float)v.Path.ExitS(Cfg.boxHalf) + v.Length;
+        // Route coordinate of a point sOffset behind (negative) or ahead of the front bumper: 0 = junction centre on the approach axis.
+        public float RouteS(Vehicle v, float sOffset = 0f) => v.S + sOffset - Cfg.spawnDistance;
+        public RI.PoseXZ CentrePose(Vehicle v) => v.Path.At(RouteS(v, -v.Length * 0.5f));
+        public float YawOf(Vehicle v) => (float)CentrePose(v).Yaw;
+        public bool Blinking(Vehicle v) => v.Path.Blinking(RouteS(v, -v.Length * 0.5f), Time - v.SpawnTime);
         public float DistToStopLine(Vehicle v) => StopLineS - v.S;
 
         public Vehicle Spawn(Approach from, int model = 0, float length = 4.3f, float startOffset = 0f, float speed = -1f)
             => Spawn(from, VehicleProfile.Car(length), model, startOffset, speed);
 
-        public Vehicle Spawn(Approach from, VehicleProfile p, int model, float startOffset = 0f, float speed = -1f, bool distracted = false)
+        public Vehicle Spawn(Approach from, VehicleProfile p, int model, float startOffset = 0f, float speed = -1f, bool distracted = false, RI.Turn turn = RI.Turn.Straight)
         {
             var v = new Vehicle
             {
-                Id = $"{(p.Truck ? "T" : "")}{from.ToString()[0]}{++spawnCount[(int)from]}", From = from, Model = model, Length = p.Length, Width = p.Width > 0 ? p.Width : 1.8f,
+                Id = $"{(p.Truck ? "T" : p.Emergency ? "A" : "")}{from.ToString()[0]}{++spawnCount[(int)from]}", From = from, Model = model, Length = p.Length, Width = p.Width > 0 ? p.Width : 1.8f,
                 Truck = p.Truck, Cruise = p.Cruise, Accel = p.Accel, ComfortDecel = p.ComfortDecel, MaxDecel = p.MaxDecel, MinGap = p.MinGap,
-                S = startOffset, Perceived = Control.Policy, Distracted = distracted
+                S = startOffset, Perceived = Control.Policy, Distracted = distracted,
+                Kind = p.Kind, Turn = turn, Path = new RI.Route(Compass.Kit(from), turn, Cfg.laneOffset, p.Truck), SpawnTime = Time,
+                Emergency = p.Emergency, Clock = p.Emergency ? new RI.BlockedClock() : null
             };
             v.Speed = speed < 0 ? CruiseOf(v) : speed;
             // A distracted driver did not see the order already standing at the junction either.
             if (distracted && Control.Policy.StateFor(from, v.Id) == ApproachState.Stop) v.Perceived = new LanePolicy(PolicyMode.Normal, Control.Policy.StopAxis, null, -1, Time, "unseen");
             Vehicles.Add(v);
-            Log("spawn", v.Id, $"from={from} s={startOffset:0.0}{(p.Truck ? ";truck" : "")}{(distracted ? ";distracted" : "")}");
+            Log("spawn", v.Id, $"from={from} s={startOffset:0.0} route={turn} kind={p.Kind}{(p.Truck ? ";truck" : "")}{(p.Emergency ? ";emergency" : "")}{(distracted ? ";distracted" : "")}");
             return v;
         }
 
@@ -227,10 +289,8 @@ namespace TrafficDemo
 
         public Vector3 WorldPosition(Vehicle v, float sOffset = 0f)
         {
-            Vector3 travel = Compass.TravelDir(v.From);
-            Vector3 right = new Vector3(travel.z, 0, -travel.x);
-            Vector3 start = -travel * Cfg.spawnDistance + right * Cfg.laneOffset;
-            return start + travel * (v.S + sOffset);
+            var p = v.Path.At(RouteS(v, sOffset));
+            return new Vector3((float)p.X, 0f, (float)p.Z);
         }
         public Vector3 CenterPosition(Vehicle v) => WorldPosition(v, -v.Length * 0.5f);
 
@@ -248,13 +308,13 @@ namespace TrafficDemo
             float myGap = BoxEntryS - me.S;
             foreach (var o in Vehicles)
             {
-                if (o == me || Compass.AxisOf(o.From) == Compass.AxisOf(me.From)) continue;
+                if (o == me || !RoutesConflict(me, o)) continue; // straight routes: exactly the crossing axis
                 if (o.Phase == VehiclePhase.Entered) return true;
-                // A crossing car already committed to entering (moving, not braking, inside its stopping distance) that arrives first.
+                // A conflicting car already committed to entering (moving, not braking, inside its stopping distance) that arrives first.
                 if (o.Phase == VehiclePhase.Approaching && o.Speed > 1f && (!o.Braking || o.RunningStop))
                 {
                     float gap = BoxEntryS - o.S;
-                    if (gap < o.Speed * o.Speed / (2f * ComfortOf(o)) + 1f && gap < myGap) return true;
+                    if (gap < o.Speed * o.Speed / (2f * ComfortOf(o)) + 1f && (gap < myGap || (gap == myGap && o.From < me.From))) return true;
                 }
             }
             return false;
@@ -288,10 +348,63 @@ namespace TrafficDemo
         // Downstream clearance: do not enter unless the whole vehicle fits on the exit road behind a stopped car there.
         bool ExitBlocked(Vehicle me)
         {
-            float need = Cfg.spawnDistance + Cfg.boxHalf + me.Length + GapOf(me);
+            // stopped vehicles on my exit road (same heading, same lane) whose rear is within box + my length + gap of the centre
+            var e = me.Path.At(me.Path.ExitS(Cfg.boxHalf + 1)); Vector2 dir = new Vector2((float)e.Fx, (float)e.Fz), lanePt = new Vector2((float)e.X, (float)e.Z);
+            float need = Cfg.boxHalf + me.Length + GapOf(me);
             foreach (var o in Vehicles)
-                if (o != me && o.From == me.From && o.Phase != VehiclePhase.Approaching && o.Speed < 0.5f && o.S - o.Length < need) return true;
+            {
+                if (o == me || o.External || o.Phase == VehiclePhase.Approaching || o.Speed >= 0.5f) continue;
+                var op = CentrePose(o); if (op.Fx * dir.x + op.Fz * dir.y < 0.9f) continue;
+                var rear = WorldPosition(o, -o.Length); Vector2 r2 = new Vector2(rear.x, rear.z);
+                float lateral = Mathf.Abs((r2.x - lanePt.x) * dir.y - (r2.y - lanePt.y) * dir.x);
+                if (lateral < 1.6f && Vector2.Dot(r2, dir) < need) return true;
+            }
             return false;
+        }
+
+        // Left turners give way to oncoming traffic; two opposing left turners go one after the other.
+        string OncomingHold(Vehicle v)
+        {
+            if (v.Turn != RI.Turn.Left) return null;
+            var o = LeadOf(Compass.Opposite(v.From));
+            if (o == null || o.External || DistToStopLine(o) > Cfg.presenceRange) return null;
+            bool oStopped = o.Perceived.StateFor(o.From, o.Id) == ApproachState.Stop && !o.NoReturn && !o.RunningStop;
+            if (oStopped) return null;
+            if (o.Turn == RI.Turn.Left) return o.From < v.From && (o.Waiting || o.Speed > 0.5f) ? "opposing left turn goes first" : null;
+            return "yield to oncoming traffic";
+        }
+
+        bool SharesLane(Vehicle leader, Vehicle v)
+        {
+            if (leader.Turn == v.Turn) return true;
+            float split = -(float)Math.Max(leader.Path.Entry, v.Path.Entry); // both still before either curve begins
+            return RouteS(leader, -leader.Length) < split;
+        }
+
+        // Cornering speed: v <= sqrt(a_lat * R) on the curve, braking toward it before.
+        float TurnCap(Vehicle v)
+        {
+            if (v.Turn == RI.Turn.Straight) return float.MaxValue;
+            float vArc = Mathf.Sqrt(Cfg.lateralAccel * (float)v.Path.Radius), start = -(float)v.Path.Entry, end = start + (float)v.Path.Arc;
+            if (RouteS(v, -v.Length) > end) return float.MaxValue;
+            float front = RouteS(v);
+            return front >= start ? vArc : Mathf.Sqrt(vArc * vArc + 2f * ComfortOf(v) * (start - front));
+        }
+
+        // Turns: the nearest vehicle ahead on my actual path (merges after the junction), from real footprints.
+        Vehicle PathLeader(Vehicle v, out float along)
+        {
+            along = float.MaxValue; Vehicle best = null;
+            var me = v.Path.At(RouteS(v)); Vector2 f = new Vector2((float)me.Fx, (float)me.Fz), p = new Vector2((float)me.X, (float)me.Z);
+            foreach (var o in Vehicles)
+            {
+                if (o == v || o.External) continue;
+                var op = CentrePose(o); if (op.Fx * f.x + op.Fz * f.y < 0.5f) continue;
+                var rear = WorldPosition(o, -o.Length); Vector2 rel = new Vector2(rear.x, rear.z) - p;
+                float a = Vector2.Dot(rel, f), lat = Mathf.Abs(rel.x * f.y - rel.y * f.x);
+                if (a > -0.5f && a < 30f && lat < (v.Width + o.Width) * 0.5f + 0.4f && a < along) { along = a; best = o; }
+            }
+            return best;
         }
 
         bool AllFourPresent()
@@ -310,7 +423,9 @@ namespace TrafficDemo
             var st = v.Perceived.StateFor(v.From, v.Id);
             if (st == ApproachState.Stop)
                 return v.Perceived.Mode == PolicyMode.GeneralStop ? "general stop" : "officer: chest/back faces this road";
+            if (Cfg.releaseTrustsOfficer && v.Id == v.Perceived.ReleasedVehicle) return null; // waved through: trusts the officer
             if (PathOccupiedAgainst(v)) return "conflicting traffic in junction";
+            string oncoming = OncomingHold(v); if (oncoming != null) return oncoming;
             if (st == ApproachState.Yield && RightHasPriority(v)) return $"yield to {Compass.RightOf(v.From)} (priority to the right)";
             if (ExitBlocked(v)) return "exit road blocked";
             if (st == ApproachState.Yield && Cfg.courtesyEnabled) return CourtesyHold(v);
@@ -354,6 +469,7 @@ namespace TrafficDemo
             for (int i = 0; i < Vehicles.Count; i++)
             {
                 var v = Vehicles[i];
+                if (v.External) continue;
                 float stopAt = float.MaxValue; string why = "";
                 if (v.Phase == VehiclePhase.Approaching)
                 {
@@ -364,14 +480,20 @@ namespace TrafficDemo
                     else if (hold != null && v.Perceived.StateFor(v.From, v.Id) != ApproachState.Stop) { stopAt = BoxEntryS - 0.2f; why = hold; }
                 }
                 // Same-lane car ahead, in any phase: cars keep their spacing after the junction too.
-                Vehicle leader = (i > 0 && Vehicles[i - 1].From == v.From) ? Vehicles[i - 1] : null;
+                Vehicle leader = null; // nearest car ahead still in my lane (a car that turned off no longer counts)
+                for (int j = i - 1; j >= 0 && Vehicles[j].From == v.From; j--) if (!Vehicles[j].External && SharesLane(Vehicles[j], v)) { leader = Vehicles[j]; break; }
                 if (leader != null)
                 {
                     float behind = leader.S - leader.Length - GapOf(v);
                     if (behind < stopAt) { stopAt = behind; why = $"queued behind {leader.Id}"; }
                 }
+                if (Cfg.turnShare > 0f && (v.Phase != VehiclePhase.Approaching || RouteS(v) > -(float)v.Path.Entry - 1f))
+                {
+                    var pl = PathLeader(v, out float along);
+                    if (pl != null && v.S + along - GapOf(v) < stopAt) { stopAt = v.S + along - GapOf(v); why = $"queued behind {pl.Id}"; }
+                }
                 float dist = stopAt - v.S;
-                float cruise = CruiseOf(v);
+                float cruise = Mathf.Min(CruiseOf(v), TurnCap(v));
                 float vTarget = stopAt == float.MaxValue ? cruise : Mathf.Min(cruise, Mathf.Sqrt(2f * ComfortOf(v) * Mathf.Max(0f, dist - 0.05f)));
                 bool wasBraking = v.Braking;
                 if (v.Speed > vTarget + 0.01f) { v.Speed = Mathf.Max(vTarget, v.Speed - MaxDecelOf(v) * dt); v.Braking = true; }
@@ -391,38 +513,50 @@ namespace TrafficDemo
                 if (v.Phase == VehiclePhase.Approaching && v.S >= BoxEntryS)
                 {
                     v.Phase = VehiclePhase.Entered;
-                    Log("enter", v.Id, $"policy={v.Perceived.Describe()};no_return={v.NoReturn}");
-                    if (v.Id == Control.Policy.ReleasedVehicle) Control.ConsumeRelease(v.Id, Time);
+                    if (v.Id == Control.Policy.ReleasedVehicle)
+                    {
+                        v.PrematureRelease = Cfg.releaseTrustsOfficer && PathOccupiedAgainst(v); // released into conflicting traffic: the officer's call
+                        Control.ConsumeRelease(v.Id, Time);
+                    }
+                    Log("enter", v.Id, $"policy={v.Perceived.Describe()};no_return={v.NoReturn};route={v.Turn}{(v.PrematureRelease ? ";premature_release" : "")}");
                 }
                 if (v.Phase == VehiclePhase.Entered && v.S >= BoxExitS(v)) { v.Phase = VehiclePhase.Cleared; Log("clear", v.Id, ""); }
             }
             DetectCollisions();
+            // Emergency vehicles: the blocked clock runs only while genuinely stationary and unable to proceed before the junction.
+            foreach (var v in Vehicles)
+            {
+                if (!v.Emergency || v.Clock == null || v.External) continue;
+                if (v.Phase != VehiclePhase.Approaching) { v.Clock.Reset(); continue; }
+                bool blocked = v.Speed <= 0.05f && v.Waiting;
+                if (v.Clock.Tick(dt, true, blocked) && !v.EmergencyExpired) { v.EmergencyExpired = true; Log("emergency_blocked", v.Id, $"approach={v.From};seconds={v.Clock.Seconds:0.00}"); }
+            }
             // Cleared cars drive on down the exit road and are removed out of view.
-            foreach (var v in Vehicles) if (v.Phase == VehiclePhase.Cleared && v.S > DespawnS) Log("despawn", v.Id, $"s={v.S:0.0}");
-            Vehicles.RemoveAll(v => v.Phase == VehiclePhase.Cleared && v.S > DespawnS);
+            foreach (var v in Vehicles) if (!v.External && v.Phase == VehiclePhase.Cleared && v.S > DespawnOf(v)) Log("despawn", v.Id, $"s={v.S:0.0}");
+            Vehicles.RemoveAll(v => !v.External && v.Phase == VehiclePhase.Cleared && v.S > DespawnOf(v));
             Control.Tick(this, Time);
         }
 
-        // Footprint overlap (all routes are axis-aligned): crossing traffic in the box, or a rear-end in a lane.
+        // Actual oriented footprints (turning and exiting vehicles included). Per step a vehicle moves at most ~0.25 m (12 m/s x 0.02 s),
+        // far below the smallest footprint, so contacts cannot tunnel. Each contact is classified from that pair's own facts.
         void DetectCollisions()
         {
             for (int i = 0; i < Vehicles.Count; i++)
                 for (int j = i + 1; j < Vehicles.Count; j++)
                 {
                     var a = Vehicles[i]; var b = Vehicles[j];
-                    if (!Overlap(a, b)) continue;
+                    if (a.External || b.External || !Overlap(a, b)) continue;
                     string key = string.CompareOrdinal(a.Id, b.Id) < 0 ? a.Id + "|" + b.Id : b.Id + "|" + a.Id;
                     if (!collidedPairs.Add(key)) continue;
-                    Collisions.Add(key); Log("collision", a.Id, $"with={b.Id}");
+                    var cause = RI.Contact.Classify(true, a.RunningStop || b.RunningStop, a.PrematureRelease || b.PrematureRelease);
+                    Collisions.Add(key);
+                    CollisionLog.Add(new CollisionRecord { Time = Time, A = a.Id, B = b.Id, KindA = a.Kind, KindB = b.Kind, Cause = cause, Point = (CenterPosition(a) + CenterPosition(b)) * 0.5f });
+                    Log("collision", a.Id, $"with={b.Id};cause={cause};routes={a.Turn}/{b.Turn}");
                 }
         }
 
-        public bool Overlap(Vehicle a, Vehicle b)
-        {
-            Vector2 Half(Vehicle v) { var d = Compass.TravelDir(v.From); return Mathf.Abs(d.x) > 0.5f ? new Vector2(v.Length * 0.5f, v.Width * 0.5f) : new Vector2(v.Width * 0.5f, v.Length * 0.5f); }
-            Vector3 ca = CenterPosition(a), cb = CenterPosition(b); Vector2 ha = Half(a), hb = Half(b);
-            return Mathf.Abs(ca.x - cb.x) < ha.x + hb.x - 0.05f && Mathf.Abs(ca.z - cb.z) < ha.y + hb.y - 0.05f;
-        }
+        static RI.VehicleSpec Footprint(Vehicle v) => new RI.VehicleSpec(Math.Max(0.5, v.Length - 0.1), Math.Max(0.5, v.Width - 0.1), 1.5, 1, 1, 1); // 5 cm tolerance per side
+        public bool Overlap(Vehicle a, Vehicle b) => RI.Contact.Touch(CentrePose(a), Footprint(a), CentrePose(b), Footprint(b));
 
         float PerpOf(Vehicle v, Vector3 origin, Vector3 dir)
         {

@@ -102,23 +102,65 @@ Score: 100 per car and 150 per truck that clears the junction safely. Warnings: 
 
 Tutorial: lesson 1 whistle, 2 vertical arm, 3 horizontal arms + persistence (arms down 1 s) + quarter turn, 4 point and beckon, then targeted palm stop. Three independent repetitions each, shown as dots and `n/3`. The ghost officer (translucent Male_13, 3 m in front) loops the current gesture using the same synthetic skeleton as the tests.
 
-## Visual style
+## Visual style (full colour since the expansion)
 
-Monochrome everywhere. The city keeps its textures, converted to luminance with contrast by `TrafficDemo/Mono` (lit, shadows). Vehicle states use value, outline, icon and text:
+Full colour everywhere. `TrafficDemo/Mono` keeps its name (every material references it) but renders full colour by default
+(`_Saturation` = 1): albedo = original texture x colour, with the original UVs and cut-out masks, in both the full and the light
+(Focus 3) city. `_Saturation` 0 brings back the earlier grey style. Officer uniform slots get colours baked once with the
+expansion's `ColourBake` into 8x8 PNG textures (`Materials/Officer/`, Android override) on white-tinted materials; only the tutorial
+ghost stays translucent. Cars without textures get a paint colour per vehicle. State is still shown by shape and text as well as colour:
 
 | State | Shown as |
 |---|---|
-| Stopped by order | black roof marker, `■ STOP` |
-| Allowed to go | bright emissive roof marker, `▲ GO` |
-| Braking | rear lights turn white |
-| Selected | pulsing white outline, `● SELECTED` |
-| Released by beckon | `▲ RELEASED` |
-| Held by palm stop | `■ HELD` |
-| Distracted | flashing roof and outline, `(!) DISTRACTED` |
-| Clearing the box | `» CLEARING` |
-| Gridlock warning | approach board pulses with a seconds countdown; HUD banner |
+| Stopped by order | red roof marker, `■ STOP` |
+| Allowed to go | green emissive marker, `▲ GO` |
+| Braking | red brake lights |
+| Selected | pulsing yellow outline, yellow marker, `● SELECTED` |
+| Released by beckon | cyan, `▲ RELEASED` |
+| Held by palm stop | red, `■ HELD` |
+| Distracted | flashing magenta marker and outline, `(!) DISTRACTED`; HUD and jury banner `DISTRACTED DRIVER FROM …` |
+| Ambulance | blue marker, `+ AMBULANCE`, blue roof lamps and siren |
+| Turning | amber indicators front and rear on the turn side, from 36 m before the centre until the end of the curve |
+| Clearing the box | orange, `» CLEARING` |
+| Gridlock / emergency warning | board countdown; HUD and jury banner turning from amber to red as time runs out |
 
-Car identities: Golf light grey, Van white, Land Cruiser dark grey, truck mid grey.
+## Expansion (Assets/RoadIncidentKit, namespace `RoadIncidents`)
+
+The kit is copied as supplied, with five documented adaptations: `ImpactBlocks.KeepClearOf` / `KeepClearRadius` keep crash pieces away from the headset (the game uses 4 m); `RoadFx` gained `densityFloor` (fog never thinner than needed to hide
+the city's cut edge at the far plane), `particleScale` (0.45 on Focus 3) and `viewCamera`; `Route` uses a 5 m left and 11 m right turn
+entry (was 6.25 / 13 / 15) so every class, the 12 m truck's tail swing included, stays inside the city's 4 m-radius kerb corners and at
+least 1.9 m from the officer (measured from the top-down render; checked by `Routes_AllTwelve_StayOnTheRealRoad_AndClearTheOfficer`).
+The kit's standalone check still passes 111/111 with these changes.
+
+* **One traffic authority.** `TrafficSim` runs Endless, Timer, tutorial and demo traffic on `RoadIncidents.Route` (straight, left,
+  right), with the kit's vehicle classes (`VehicleProfile.FromClass`: hatchback = Golf model, sedan = generated body, SUV = Land
+  Cruiser, van = Van, 12 m box truck, ambulance), one cruise speed sampled per trip, cornering speed `sqrt(2.5 m/s^2 x R)`, lane
+  sharing until the curves diverge, merge-aware following after the junction, left turners yielding to oncoming traffic, and route
+  conflicts from a 12 x 12 swept-path table (straight routes give exactly the old crossing-axis rule). The straight-through sponsor
+  demo and the rehearsal scene keep `turnShare` 0.
+* **Collisions** are `Contact.Touch` on the actual oriented footprints of every pair at every 20 ms step (max 0.25 m per step) and are
+  classified by `Contact.Classify` from that pair's facts: a driver who missed the officer's stop (`RunningStop`), or a vehicle released
+  by beckon into conflicting traffic (`PrematureRelease`, recorded at box entry; in game modes a beckoned driver trusts the officer and
+  does not check cross traffic). Scored runs end with `end_distracted`, `end_early_release` or `end_collision`, plus the kit's debrief.
+* **Emergency vehicles** carry their own `BlockedClock`: it runs only while the ambulance is stationary (speed <= 0.05 m/s) and waiting
+  before the junction during active play, resets on real progress, and ends a scored run at 5.00 s (`end_emergency`). Scheduled per
+  difficulty (95 / 70 / 45 s, endless 90 s shrinking to 40 s), one at a time, and on demand (pause menu or `J`).
+* **Incident training** (`GameMode.Training`): the kit's `IncidentSession` under a unit-scale root at the junction, stepped by the
+  director once per active simulation step (`TrafficDemoRunner.SimStepped`, `tickInUpdate` off, world board off), after a 3 s get-ready
+  phase in which the vehicles hold their start poses and gestures already count from time zero (the supplied early-release pair only
+  collides for releases in its first 1.25 s, faster than any real point-and-beckon; the phase makes that failure demonstrable). Live or rehearsal
+  gestures go through the same recognizer; accepted orders map to `InputEvent`s (whistle -> Whistle, general stop -> AllStop,
+  palm stop at A -> StopTarget, beckon releasing A -> Release, directional opening A's road -> Release / DirectPriority). Driver A has a
+  stand-in `Vehicle` (`External`) in the selection system so pointing and palm stops target it by its real position. Pause and
+  tracking loss pause the session; `Finished` (subscribed once) freezes the run and shows the result page with `Debrief.Title` and
+  `Debrief.Advice`; Retry clears fragments, selection, audio and the stand-in.
+* **Presentation:** each vehicle has a `VehicleView` on its centred pivot (indicators, ambulance lamps and positional siren, horn on hard
+  braking, truck horns); `ImpactBlocks` breaks the two vehicles of a run-ending contact into render-only pieces on unscaled time
+  (never on an emergency timeout). `RoadFx` sets sun, ambient, sky, fog and local rain/snow (anchored to the headset) plus street,
+  rain and wind beds; `SkyClouds` adds visible cloud cover. Weather is visual and audible only: braking and gesture thresholds are
+  unchanged.
+* **Body:** `OfficerAvatar` turns the whole model (feet, pelvis, torso, shoulders) toward the recognizer's torso heading at 330 deg/s
+  before arm IK; head-only looks never change it; the XR origin and camera are never rotated.
 
 ## VR budget
 

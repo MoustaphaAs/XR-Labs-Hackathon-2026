@@ -1,7 +1,12 @@
 {
   "name": "TrafficDemo.Editor",
   "rootNamespace": "TrafficDemo.EditorTools",
-  "references": ["TrafficDemo.Runtime"],
-  "includePlatforms": ["Editor"],
+  "references": [
+    "TrafficDemo.Runtime",
+    "RoadIncidents"
+  ],
+  "includePlatforms": [
+    "Editor"
+  ],
   "autoReferenced": true
 }

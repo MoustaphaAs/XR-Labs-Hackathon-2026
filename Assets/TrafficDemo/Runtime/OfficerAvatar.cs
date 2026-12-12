@@ -20,6 +20,10 @@ namespace TrafficDemo
         [Range(0.01f, 0.2f)] public float fingerSmoothing = 0.04f;    // s; optical joints jitter a little
         public float neutralReturnTime = 0.3f;                         // s; fingers relax when tracking is lost
         public float wristLimitDeg = 85f;
+        [Tooltip("Whole-body turn rate toward the torso heading (deg/s): pelvis, torso, feet and shoulders rotate together, before arm IK.")]
+        public float bodyTurnRate = 330f;
+        float visYaw; bool hasYaw;
+        public float VisualYaw => visYaw;
 
         sealed class Arm
         {
@@ -103,7 +107,11 @@ namespace TrafficDemo
             if (!Ready) return;
             dt = Mathf.Min(dt, 0.1f);
             for (int i = 0; i < resetBones.Length; i++) resetBones[i].localRotation = resetLocal[i];
-            var bodyRot = Quaternion.Euler(0, p.bodyYaw, 0);
+            // The torso heading comes from the calibrated wrist trackers (never the headset), held through pointing and one-arm
+            // poses by the recognizer; the visual body follows it smoothly so a real quarter turn rotates feet, pelvis and shoulders.
+            if (!hasYaw || dt <= 0f) { visYaw = p.bodyYaw; hasYaw = true; }
+            else visYaw = Mathf.MoveTowardsAngle(visYaw, p.bodyYaw, bodyTurnRate * dt);
+            var bodyRot = Quaternion.Euler(0, visYaw, 0);
             float eye = p.eyeHeight > 0.5f ? p.eyeHeight : p.headHeight;
             float scale = autoScale ? Mathf.Clamp((eye - p.shoulderDrop) / Mathf.Max(0.5f, modelShoulderY), 0.7f, 1.3f) : transform.localScale.y;
             transform.localScale = Vector3.one * scale;

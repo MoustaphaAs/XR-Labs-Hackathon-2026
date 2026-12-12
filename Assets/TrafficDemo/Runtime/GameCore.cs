@@ -1,10 +1,11 @@
 using System;
 using System.Collections.Generic;
 using UnityEngine;
+using RI = RoadIncidents;
 
 namespace TrafficDemo
 {
-    public enum GameMode { None, Tutorial, Endless, Timed, SponsorDemo }
+    public enum GameMode { None, Tutorial, Endless, Timed, SponsorDemo, Training }
     public enum Difficulty { Easy, Medium, Hard }
     public enum GameState { Boot, Calibration, Menu, Playing, Paused, Results }
 
@@ -30,6 +31,11 @@ namespace TrafficDemo
         public float endlessIntervalPerMinute = 0.85f, endlessMinInterval = 1.2f;
         public float endlessTrucksPerMinute = 0.05f, endlessMaxTrucks = 0.40f;
         public float endlessDistractedPerMinute = 0.04f, endlessMaxDistracted = 0.25f;
+        // Expansion: seconds between scheduled emergency vehicles (0 = none) and the share of turning trips.
+        public float emergencyEasy = 95f, emergencyMedium = 70f, emergencyHard = 45f, endlessEmergencyStart = 90f, endlessEmergencyMin = 40f;
+        public float turnShare = 0.45f;
+        public int emergencyPoints = 250;
+        public float EmergencyEvery(Difficulty d) => d == Difficulty.Easy ? emergencyEasy : d == Difficulty.Medium ? emergencyMedium : emergencyHard;
 
         public DifficultyPreset For(Difficulty d) => d == Difficulty.Easy ? easy : d == Difficulty.Medium ? medium : hard;
     }
@@ -39,7 +45,10 @@ namespace TrafficDemo
     {
         readonly System.Random rng; readonly GameRules rules; readonly DifficultyPreset preset; readonly bool endless;
         double next = 1.0, startedAt = -1; int lastApproach = -1;
+        double nextEmergency = double.MaxValue; bool emergencyRequested; readonly float emergencyEvery;
         public float Interval { get; private set; }
+        public float EmergencyEvery => emergencyEvery;
+        public void RequestEmergency() => emergencyRequested = true; // jury: an ambulance on demand
         public float TruckShare { get; private set; }
         public float DistractedShare { get; private set; }
 
@@ -47,31 +56,57 @@ namespace TrafficDemo
         {
             rng = new System.Random(seed); rules = r; endless = mode == GameMode.Endless; preset = endless ? r.easy : r.For(d);
             Interval = (preset.spawnMin + preset.spawnMax) * 0.5f; TruckShare = preset.truckShare; DistractedShare = preset.distractedShare;
+            emergencyEvery = endless ? r.endlessEmergencyStart : r.EmergencyEvery(d);
         }
+
+        // Class mix for ordinary trips: Golf hatchbacks, sedans, Land Cruiser SUVs, vans (trucks by TruckShare).
+        RI.VehicleClass PickClass(bool truck)
+        {
+            if (truck) return RI.VehicleClass.BoxTruck;
+            double r = rng.NextDouble();
+            return r < 0.35 ? RI.VehicleClass.Hatchback : r < 0.60 ? RI.VehicleClass.Sedan : r < 0.82 ? RI.VehicleClass.SUV : RI.VehicleClass.Van;
+        }
+        public static int ModelFor(RI.VehicleClass k) => k == RI.VehicleClass.Hatchback ? 0 : k == RI.VehicleClass.Van ? 1 : k == RI.VehicleClass.SUV ? 2 : -1; // -1: generated body
 
         // pickCar(rng) -> (model index, length). Returns the spawned vehicle or null.
         public Vehicle Tick(TrafficSim sim, double t, Func<System.Random, (int model, float length)> pickCar)
         {
-            if (startedAt < 0) { startedAt = t; next = t + 1.0; }
+            if (startedAt < 0) { startedAt = t; next = t + 1.0; nextEmergency = emergencyEvery > 0 ? t + emergencyEvery * 0.5 : double.MaxValue; }
             float minutes = (float)(t - startedAt) / 60f;
             float k = endless ? Mathf.Pow(rules.endlessIntervalPerMinute, minutes) : 1f;
             float lo = Mathf.Max(endless ? rules.endlessMinInterval : 0.1f, preset.spawnMin * k), hi = Mathf.Max(lo, preset.spawnMax * k);
             Interval = (lo + hi) * 0.5f;
             TruckShare = endless ? Mathf.Min(rules.endlessMaxTrucks, preset.truckShare + rules.endlessTrucksPerMinute * minutes) : preset.truckShare;
             DistractedShare = endless ? Mathf.Min(rules.endlessMaxDistracted, preset.distractedShare + rules.endlessDistractedPerMinute * minutes) : preset.distractedShare;
+            // Emergency encounter: scheduled (seeded) or requested; one ambulance at a time, straight through.
+            if ((emergencyRequested || t >= nextEmergency) && !sim.Vehicles.Exists(x => x.Emergency && x.Phase != VehiclePhase.Cleared))
+            {
+                var amb = VehicleProfile.FromClass(RI.VehicleClass.Ambulance, rng.NextDouble());
+                int first = rng.Next(4), ea = -1;
+                for (int q = 0; q < 4 && ea < 0; q++) if (sim.HasRoomToSpawn((Approach)((first + q) % 4), amb)) ea = (first + q) % 4;
+                if (ea >= 0)
+                {
+                    float every = endless ? Mathf.Max(rules.endlessEmergencyMin, emergencyEvery * Mathf.Pow(0.9f, minutes)) : emergencyEvery;
+                    nextEmergency = every > 0 ? t + every * (0.8 + 0.4 * rng.NextDouble()) : double.MaxValue;
+                    emergencyRequested = false;
+                    return sim.Spawn((Approach)ea, amb, -1, 0f, -1f, false);
+                }
+            }
             if (t < next) return null;
             next = t + lo + (hi - lo) * rng.NextDouble();
             int a = rng.Next(4); if (a == lastApproach) a = rng.Next(4); lastApproach = a; // mild spread over the four roads
             bool truck = rng.NextDouble() < TruckShare;
-            var car = pickCar(rng);
-            var profile = truck ? VehicleProfile.BoxTruck : VehicleProfile.Car(car.length);
+            var kind = PickClass(truck);
+            var profile = VehicleProfile.FromClass(kind, rng.NextDouble());
             bool distracted = rng.NextDouble() < DistractedShare;
+            double tr = rng.NextDouble();
+            var turn = tr < sim.Cfg.turnShare * 0.5 ? RI.Turn.Left : tr < sim.Cfg.turnShare ? RI.Turn.Right : RI.Turn.Straight;
             if (!sim.HasRoomToSpawn((Approach)a, profile))
             {
                 sim.SpawnBlocked++; sim.Log("spawn_blocked", null, ((Approach)a).ToString());
                 return null;
             }
-            return sim.Spawn((Approach)a, profile, truck ? -1 : car.model, 0f, -1f, distracted);
+            return sim.Spawn((Approach)a, profile, ModelFor(kind), 0f, -1f, distracted, turn);
         }
     }
 
@@ -85,6 +120,9 @@ namespace TrafficDemo
         public int Score, Cleared, Trucks, Whistles, Collisions;
         public double Elapsed, TimeLeft;
         public bool Won; public string EndKey = "", EndDetail = "";
+        public RI.Result EndCause = RI.Result.Running;   // the expansion's classification of the terminal event (debrief title and advice)
+        public string EndVehicles = "";                 // vehicles involved, e.g. "Hatchback N3 / BoxTruck TE2"
+        public string EmergencyId; public double EmergencySeconds; // the ambulance currently blocked, if any
         public string WarningKey = "", WarningArg = ""; public float WarningSeverity; // 0..1
         public readonly float[] StalledFor = new float[4];
         public bool Scored => Mode == GameMode.Endless || Mode == GameMode.Timed;
@@ -95,17 +133,26 @@ namespace TrafficDemo
         public void Start(GameMode m, Difficulty d, TrafficSim sim)
         {
             Mode = m; Diff = d; State = GameState.Playing; Score = Cleared = Trucks = Whistles = Collisions = 0; Elapsed = 0; TimeLeft = Rules.timedSeconds;
-            Won = false; EndKey = EndDetail = WarningKey = WarningArg = ""; WarningSeverity = 0; Array.Clear(StalledFor, 0, 4);
+            Won = false; EndKey = EndDetail = WarningKey = WarningArg = EndVehicles = ""; EndCause = RI.Result.Running; EmergencyId = null; EmergencySeconds = 0; WarningSeverity = 0; Array.Clear(StalledFor, 0, 4);
             simSeen = sim != null ? sim.Events.Count : 0;
         }
 
         public void Pause() { if (State == GameState.Playing) State = GameState.Paused; }
         public void Resume() { if (State == GameState.Paused) State = GameState.Playing; }
 
-        public void End(bool won, string key, string detail)
+        public void End(bool won, string key, string detail, RI.Result cause = RI.Result.Running, string vehicles = "")
         {
             if (State == GameState.Results) return; // one terminal result per run
-            Won = won; EndKey = key; EndDetail = detail; State = GameState.Results; WarningKey = ""; Ended?.Invoke(this);
+            Won = won; EndKey = key; EndDetail = detail; EndCause = cause; EndVehicles = vehicles; State = GameState.Results; WarningKey = ""; Ended?.Invoke(this);
+        }
+
+        static string Who(TrafficSim sim, string id) { var v = sim.Find(id); return v == null ? id : $"{v.Kind} {id}"; }
+
+        static string Field(string detail, string name)
+        {
+            if (detail == null) return "";
+            foreach (var part in detail.Split(';')) { int i = part.IndexOf('='); if (i > 0 && part.Substring(0, i) == name) return part.Substring(i + 1); }
+            return "";
         }
 
         public void Tick(TrafficSim sim, float dt)
@@ -115,8 +162,19 @@ namespace TrafficDemo
             for (; simSeen < sim.Events.Count; simSeen++)
             {
                 var e = sim.Events[simSeen];
-                if (e.Kind == "clear") { Cleared++; bool truck = e.VehicleId != null && e.VehicleId.StartsWith("T"); if (truck) Trucks++; Score += truck ? Rules.truckPoints : Rules.carPoints; }
-                else if (e.Kind == "collision") { Collisions++; if (HasLosses) { End(false, "end_collision", $"{e.VehicleId} / {e.Detail.Replace("with=", "")}"); return; } }
+                // ambulance ids start with A, trucks with T (road letters are N, E, S, W)
+                if (e.Kind == "clear") { Cleared++; bool truck = e.VehicleId != null && e.VehicleId.StartsWith("T"), amb = e.VehicleId != null && e.VehicleId.StartsWith("A"); if (truck) Trucks++; Score += amb ? Rules.emergencyPoints : truck ? Rules.truckPoints : Rules.carPoints; }
+                else if (e.Kind == "collision")
+                {
+                    Collisions++;
+                    if (HasLosses)
+                    {
+                        string other = Field(e.Detail, "with"); var cause = Enum.TryParse(Field(e.Detail, "cause"), out RI.Result c) ? c : RI.Result.Collision;
+                        string key = cause == RI.Result.DistractedCrash ? "end_distracted" : cause == RI.Result.EarlyReleaseCrash ? "end_early_release" : "end_collision";
+                        End(false, key, $"{e.VehicleId} / {other}", cause, $"{Who(sim, e.VehicleId)} / {Who(sim, other)}"); return;
+                    }
+                }
+                else if (e.Kind == "emergency_blocked" && HasLosses) { End(false, "end_emergency", Field(e.Detail, "approach"), RI.Result.EmergencyBlocked, Who(sim, e.VehicleId)); return; }
                 else if (e.Kind == "spawn_blocked" && HasLosses) { End(false, "end_spawn", e.Detail); return; }
             }
             if (!HasLosses) return;
@@ -137,12 +195,22 @@ namespace TrafficDemo
                 if (StalledFor[i] >= Rules.gridlockSeconds) { End(false, "end_gridlock", ((Approach)i).ToString()); return; }
             }
             WarningKey = ""; WarningArg = ""; WarningSeverity = 0;
-            if (worst >= Rules.gridlockWarnSeconds)
+            // Emergency first: an ambulance on the approaches is announced, a blocked one counts down to 5.00 s.
+            EmergencyId = null; EmergencySeconds = 0;
+            foreach (var v in sim.Vehicles)
+            {
+                if (!v.Emergency || v.Phase != VehiclePhase.Approaching || v.Clock == null) continue;
+                EmergencyId = v.Id; EmergencySeconds = v.Clock.Seconds;
+                if (v.Clock.Seconds > 0) { WarningKey = "warn_emergency_blocked"; WarningArg = $"{v.From}|{v.Clock.Seconds:0.0}|{RI.BlockedClock.Limit - v.Clock.Seconds:0.0}"; WarningSeverity = (float)(v.Clock.Seconds / RI.BlockedClock.Limit); }
+                else { WarningKey = "warn_emergency"; WarningArg = v.From.ToString(); WarningSeverity = 0.4f; }
+                break;
+            }
+            if (WarningKey == "" && worst >= Rules.gridlockWarnSeconds)
             {
                 WarningKey = "warn_gridlock"; WarningArg = $"{(Approach)worstLane}|{Mathf.CeilToInt(Rules.gridlockSeconds - worst)}";
                 WarningSeverity = Mathf.InverseLerp(Rules.gridlockWarnSeconds, Rules.gridlockSeconds, worst);
             }
-            else
+            else if (WarningKey == "")
                 for (int i = 0; i < 4; i++)
                     if (sim.QueueTailS((Approach)i) < Rules.queueWarnTail) { WarningKey = "warn_queue"; WarningArg = ((Approach)i).ToString(); WarningSeverity = 0.5f; break; }
 
@@ -236,6 +304,7 @@ namespace TrafficDemo
         public static bool Has(string key) => Table.ContainsKey(key);
         public static IEnumerable<string> Keys => Table.Keys;
         public static string Road(string approach) => T("road_" + approach.ToLowerInvariant());
+        public static RI.Language Kit => current == Lang.FR ? RI.Language.French : current == Lang.NL ? RI.Language.Dutch : RI.Language.English;
 
         static readonly Dictionary<string, string[]> Table = new Dictionary<string, string[]>
         {
@@ -302,6 +371,31 @@ namespace TrafficDemo
             ["end_collision"] = new[] { "Collision: {0}", "Collision : {0}", "Botsing: {0}" },
             ["end_spawn"] = new[] { "The {0} queue reached the edge of the city", "La file {0} a atteint le bord de la ville", "De file {0} bereikte de rand van de stad" },
             ["end_gridlock"] = new[] { "The {0} road stood still for 15 seconds", "La voie {0} est restée bloquée 15 secondes", "Weg {0} stond 15 seconden stil" },
+            ["end_distracted"] = new[] { "Collision: {0}", "Collision : {0}", "Botsing: {0}" },
+            ["end_early_release"] = new[] { "Collision: {0}", "Collision : {0}", "Botsing: {0}" },
+            ["end_emergency"] = new[] { "Ambulance stopped on the {0} road", "Ambulance arrêtée sur la voie {0}", "Ambulance stil op weg {0}" },
+            ["res_elapsed"] = new[] { "After {0:0.0} s", "Après {0:0.0} s", "Na {0:0.0} s" },
+            ["res_vehicles"] = new[] { "Vehicles: {0}", "Véhicules : {0}", "Voertuigen: {0}" },
+            ["res_weather"] = new[] { "Weather: {0}", "Météo : {0}", "Weer: {0}" },
+            ["menu_training"] = new[] { "Incident training", "Entraînement aux incidents", "Incidenttraining" },
+            ["menu_weather"] = new[] { "Weather", "Météo", "Weer" },
+            ["menu_emergency_now"] = new[] { "Send an ambulance now", "Envoyer une ambulance", "Stuur nu een ambulance" },
+            ["training_title"] = new[] { "Choose an incident", "Choisissez un incident", "Kies een incident" },
+            ["inc_distracted"] = new[] { "1 · Distracted driver", "1 · Conducteur distrait", "1 · Afgeleide bestuurder" },
+            ["inc_distracted_desc"] = new[] { "A driver missed your stop while a truck crosses", "Un conducteur a manqué votre arrêt pendant qu'un camion traverse", "Een bestuurder miste je stopteken terwijl een vrachtwagen oversteekt" },
+            ["inc_early"] = new[] { "2 · Early release", "2 · Départ trop tôt", "2 · Te vroeg vrijgegeven" },
+            ["inc_early_desc"] = new[] { "A long truck is still crossing the junction", "Un long camion traverse encore le carrefour", "Een lange vrachtwagen steekt nog over" },
+            ["inc_emergency"] = new[] { "3 · Emergency priority", "3 · Priorité d'urgence", "3 · Voorrang bij nood" },
+            ["inc_emergency_desc"] = new[] { "Let the ambulance through within 5 seconds", "Faites passer l'ambulance en moins de 5 secondes", "Laat de ambulance binnen 5 seconden door" },
+            ["inc_hint_distracted"] = new[] { "Whistle, repeat the stop or palm-stop the blue car while it can still brake", "Sifflez, répétez l'arrêt ou faites stop de la paume à la voiture bleue tant qu'elle peut freiner", "Fluit, herhaal het stopteken of geef de blauwe auto een handpalmstop zolang hij kan remmen" },
+            ["inc_hint_early"] = new[] { "Wait until the truck's rear has cleared, then point at the blue car and beckon", "Attendez que l'arrière du camion soit passé, puis pointez la voiture bleue et faites signe", "Wacht tot de achterkant van de vrachtwagen voorbij is, wijs dan de blauwe auto aan en wenk" },
+            ["inc_hint_emergency"] = new[] { "Stop the other road (arm up), then point at the ambulance and beckon", "Arrêtez l'autre voie (bras levé), puis pointez l'ambulance et faites signe", "Stop de andere weg (arm omhoog), wijs dan de ambulance aan en wenk" },
+            ["inc_ready"] = new[] { "GET READY  {0}", "PRÉPAREZ-VOUS  {0}", "MAAK JE KLAAR  {0}" },
+            ["mode_training"] = new[] { "INCIDENT TRAINING", "ENTRAÎNEMENT", "INCIDENTTRAINING" },
+            ["warn_emergency"] = new[] { "AMBULANCE APPROACHING FROM {0}", "AMBULANCE ARRIVE DU {0}", "AMBULANCE NADERT UIT {0}" },
+            ["warn_emergency_blocked"] = new[] { "AMBULANCE BLOCKED {1} s  ·  {2} s LEFT", "AMBULANCE BLOQUÉE {1} s  ·  ENCORE {2} s", "AMBULANCE GEBLOKKEERD {1} s  ·  NOG {2} s" },
+            ["warn_distracted"] = new[] { "DISTRACTED DRIVER FROM {0}: WHISTLE!", "CONDUCTEUR DISTRAIT DU {0} : SIFFLEZ !", "AFGELEIDE BESTUURDER UIT {0}: FLUIT!" },
+            ["label_emergency"] = new[] { "AMBULANCE", "AMBULANCE", "AMBULANCE" },
             ["end_time"] = new[] { "180 seconds without an accident", "180 secondes sans accident", "180 seconden zonder ongeval" },
             // tutorial
             ["tut_lesson"] = new[] { "LESSON {0}/4", "LEÇON {0}/4", "LES {0}/4" },

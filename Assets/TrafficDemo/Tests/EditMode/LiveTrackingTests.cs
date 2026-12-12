@@ -64,7 +64,7 @@ namespace TrafficDemo.Tests
         }
 
         // ---------------- avatar mapping on a procedural CC_Base rig ----------------
-        static GameObject Rig()
+        internal static GameObject Rig()
         {
             var root = new GameObject("rig");
             Transform B(string n, Transform parent, Vector3 world) { var t = new GameObject(n).transform; t.SetParent(parent, true); t.position = world; return t; }
