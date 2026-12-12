@@ -1,0 +1,9 @@
+{
+  "name": "TrafficDemo.XREditor",
+  "rootNamespace": "TrafficDemo.EditorTools",
+  "references": ["TrafficDemo.Editor", "TrafficDemo.Runtime", "Unity.XR.Management", "Unity.XR.Management.Editor", "Unity.XR.OpenXR", "Unity.XR.OpenXR.Editor"],
+  "includePlatforms": ["Editor"],
+  "autoReferenced": true,
+  "defineConstraints": ["TRAFFIC_VIVE"],
+  "versionDefines": [{ "name": "com.htc.upm.vive.openxr", "expression": "2.5.0", "define": "TRAFFIC_VIVE" }]
+}

@@ -1,0 +1,298 @@
+using System;
+using System.Collections.Generic;
+using UnityEngine;
+
+namespace TrafficDemo
+{
+    public struct TrackedPose
+    {
+        public bool Valid; public Vector3 Position; public Quaternion Rotation;
+        public float Age; // seconds since the runtime last updated this pose; negative = source gives no timestamp
+        public static TrackedPose At(Vector3 p, Quaternion r, float age = 0f) => new TrackedPose { Valid = true, Position = p, Rotation = r, Age = age };
+    }
+
+    // Finger joints in the same XR-origin space as the trackers.
+    public struct HandJoints
+    {
+        public bool Valid; public float Age;
+        public Vector3 Wrist, Palm, IndexProximal, IndexTip, MiddleProximal, MiddleTip, RingProximal, RingTip, LittleProximal, LittleTip;
+    }
+
+    public sealed class BodyFrame
+    {
+        public double Time;
+        public string Source = "?";
+        public TrackedPose Head, LeftTracker, RightTracker, Chest;
+        public HandJoints LeftJoints, RightJoints;
+    }
+
+    [Serializable]
+    public class Calibration
+    {
+        public float shoulderDrop = 0.24f;      // head -> shoulder height
+        public float shoulderHalfWidth = 0.19f;
+        public float armReach = 0.62f;          // shoulder -> hand at full extension
+        public float forwardYaw = 0f;           // named road at calibration: 0 = north
+        public Vector3 leftTrackerToHand = new Vector3(0, -0.03f, 0);  // tracker local frame
+        public Vector3 rightTrackerToHand = new Vector3(0, -0.03f, 0);
+        public float chestYawOffset = 0f;       // chest tracker yaw minus body yaw
+        public bool calibrated;
+    }
+
+    [Serializable]
+    public class GestureConfig
+    {
+        public float holdTime = 0.35f, rearmTime = 0.25f;
+        public float extendEnter = 0.75f, extendStay = 0.65f;      // fraction of reach
+        public float verticalEnter = 0.88f, verticalStay = 0.80f;  // dir.y
+        public float lateralEnter = 0.85f, lateralStay = 0.75f;    // dot with body side axis
+        public float lateralMaxY = 0.42f, lateralStayMaxY = 0.55f;
+        public float nearHead = 0.28f;
+        public float staleAfter = 0.3f;          // no runtime update for this long = lost (a stationary, updating pose stays valid)
+        public float torsoStableTime = 0.6f, torsoStableDeg = 8f, axisSwitchDeg = 55f;
+        public float baselineMin = 0.25f, baselineMax = 2.0f, baselineMaxDy = 0.4f;
+        public float pointStableTime = 0.3f;
+        public float fingerLossGrace = 0.25f;
+        public float beckonToward = 0.10f, beckonSweep = 0.15f, beckonWindow = 0.7f;
+    }
+
+    public enum ArmPose { None, Down, Vertical, Lateral }
+    public enum TorsoSource { Calibration, ChestTracker, HandsBaseline, Held }
+
+    // Turns a stream of BodyFrames into orders. Stateless about traffic: it only queries targets.
+    public sealed class GestureRecognizer
+    {
+        public Calibration Cal = new Calibration();
+        public GestureConfig Cfg = new GestureConfig();
+
+        // Inspectable state (shown in HUD / log)
+        public ArmPose LeftArm, RightArm;
+        public string RawPose = "neutral", AcceptedPose = "neutral";
+        public TorsoSource TorsoSrc = TorsoSource.Calibration;
+        public float BodyYaw; public Axis BodyAxis = Axis.NorthSouth; public double TorsoHeldSince;
+        public bool HeadValid, LeftTrackerValid, RightTrackerValid, LeftJointsValid, RightJointsValid, ChestValid;
+        public string FingerPoseL = "-", FingerPoseR = "-", PointCandidate = "", LastNote = "";
+
+        string candidate = "neutral"; double candidateSince; double leftPoseAt = -1; string emittedFor = null; bool rearmedFlag;
+        float torsoCandYaw; double torsoCandSince = -1;
+        string pointId; double pointSince; double fingersLostSince = -1;
+        readonly List<(double t, Vector3 p)> palmHist = new List<(double, Vector3)>();
+        double beckonCooldownUntil;
+
+        public void ResetState(float yaw)
+        {
+            BodyYaw = yaw; BodyAxis = Compass.AxisOfYaw(yaw); TorsoSrc = TorsoSource.Calibration;
+            candidate = AcceptedPose = RawPose = "neutral"; emittedFor = null; leftPoseAt = -1; torsoCandSince = -1;
+            pointId = null; palmHist.Clear(); fingersLostSince = -1;
+        }
+
+        public Vector3 BodyForward => Quaternion.Euler(0, BodyYaw, 0) * Vector3.forward;
+        public Vector3 BodyRight => Quaternion.Euler(0, BodyYaw, 0) * Vector3.right;
+        public Vector3 Neck(BodyFrame f) { var hf = Flat(f.Head.Rotation * Vector3.forward); return f.Head.Position + Vector3.down * Cal.shoulderDrop - hf * 0.06f; }
+        public Vector3 Shoulder(BodyFrame f, bool left) => Neck(f) + BodyRight * (left ? -Cal.shoulderHalfWidth : Cal.shoulderHalfWidth);
+        public Vector3 Hand(BodyFrame f, bool left)
+        {
+            var t = left ? f.LeftTracker : f.RightTracker;
+            return t.Position + t.Rotation * (left ? Cal.leftTrackerToHand : Cal.rightTrackerToHand);
+        }
+
+        // targetQuery: (origin, dir) -> vehicle ids hit (sorted). travelDir: id -> travel direction of that car or null.
+        public List<Order> Update(BodyFrame f, Func<Vector3, Vector3, List<string>> targetQuery, Func<string, Vector3?> travelDir, string selectedId)
+        {
+            var orders = new List<Order>();
+            double t = f.Time;
+            HeadValid = Fresh(f.Head.Valid, f.Head.Age);
+            LeftTrackerValid = Fresh(f.LeftTracker.Valid, f.LeftTracker.Age);
+            RightTrackerValid = Fresh(f.RightTracker.Valid, f.RightTracker.Age);
+            ChestValid = Fresh(f.Chest.Valid, f.Chest.Age);
+            LeftJointsValid = Fresh(f.LeftJoints.Valid, f.LeftJoints.Age);
+            RightJointsValid = Fresh(f.RightJoints.Valid, f.RightJoints.Age);
+            string src = f.Source;
+
+            if (!HeadValid) { RawPose = "no head tracking"; LeftArm = RightArm = ArmPose.None; ExpireIfNeeded(orders, selectedId, src, t, false); return orders; }
+
+            FingerPoseL = LeftJointsValid ? FingerPose(f.LeftJoints) : "lost";
+            FingerPoseR = RightJointsValid ? FingerPose(f.RightJoints) : "lost";
+
+            // --- Torso heading ---
+            UpdateTorso(f, t, orders, src);
+
+            // --- Arm poses ---
+            // A visible pointing hand, or an open hand while a car is selected (beckon), never counts as a lateral stop arm.
+            bool sel = selectedId != null;
+            LeftArm = LeftTrackerValid ? ClassifyArm(f, true, LeftArm, FingerPoseL == "point" || (sel && FingerPoseL == "open")) : ArmPose.None;
+            RightArm = RightTrackerValid ? ClassifyArm(f, false, RightArm, FingerPoseR == "point" || (sel && FingerPoseR == "open")) : ArmPose.None;
+
+            // Priority: vertical > lateral > finger gestures.
+            string raw;
+            if (LeftArm == ArmPose.Vertical || RightArm == ArmPose.Vertical) raw = "vertical";
+            else if (LeftArm == ArmPose.Lateral && RightArm == ArmPose.Lateral) raw = "horizontal-both";
+            else if (LeftArm == ArmPose.Lateral) raw = "horizontal-left";
+            else if (RightArm == ArmPose.Lateral) raw = "horizontal-right";
+            else raw = "neutral";
+            RawPose = raw;
+
+            // Rearm: the pose family that produced the last order must be left for rearmTime.
+            if (emittedFor != null)
+            {
+                if (Family(raw) != Family(emittedFor)) { if (leftPoseAt < 0) leftPoseAt = t; if (t - leftPoseAt >= Cfg.rearmTime) rearmedFlag = true; }
+                else leftPoseAt = -1;
+            }
+            if (raw != candidate) { candidate = raw; candidateSince = t; }
+            if (t - candidateSince >= Cfg.holdTime && AcceptedPose != candidate)
+            {
+                AcceptedPose = candidate;
+                bool rearmed = emittedFor == null || Family(candidate) != Family(emittedFor) || rearmedFlag;
+                if (candidate != "neutral" && rearmed)
+                {
+                    if (candidate == "vertical") orders.Add(Order.Of(OrderKind.GeneralStop, src));
+                    else orders.Add(Order.Of(OrderKind.Directional, src, BodyAxis));
+                    emittedFor = candidate; leftPoseAt = -1; rearmedFlag = false;
+                }
+            }
+
+            // --- Finger gestures (only while no arm order pose is active) ---
+            bool armBusy = raw != "neutral";
+            ExpireIfNeeded(orders, selectedId, src, t, armBusy);
+            if (!armBusy) FingerGestures(f, t, orders, targetQuery, travelDir, selectedId, src);
+            return orders;
+        }
+
+        static string Family(string pose) => pose.StartsWith("horizontal") ? "horizontal" : pose;
+
+        ArmPose ClassifyArm(BodyFrame f, bool left, ArmPose prev, bool pointing)
+        {
+            Vector3 hand = Hand(f, left), sh = Shoulder(f, left);
+            Vector3 v = hand - sh; float r = v.magnitude; if (r < 1e-4f) return ArmPose.Down;
+            Vector3 d = v / r;
+            if ((hand - f.Head.Position).magnitude < Cfg.nearHead) return ArmPose.Down; // head scratching, adjusting the headset
+            bool stay = prev == ArmPose.Vertical;
+            if (r > Cal.armReach * (stay ? Cfg.extendStay : Cfg.extendEnter) && d.y > (stay ? Cfg.verticalStay : Cfg.verticalEnter)) return ArmPose.Vertical;
+            stay = prev == ArmPose.Lateral;
+            Vector3 side = left ? -BodyRight : BodyRight;
+            Vector3 dh = Flat(d);
+            float lat = Vector3.Dot(dh, side) * Flat(v).magnitude / r; // cosine to side axis, in 3D
+            if (!pointing && r > Cal.armReach * (stay ? Cfg.extendStay : Cfg.extendEnter)
+                && Mathf.Abs(d.y) < (stay ? Cfg.lateralStayMaxY : Cfg.lateralMaxY) && lat > (stay ? Cfg.lateralStay : Cfg.lateralEnter)) return ArmPose.Lateral;
+            return ArmPose.Down;
+        }
+
+        void UpdateTorso(BodyFrame f, double t, List<Order> orders, string src)
+        {
+            float? yaw = null; TorsoSource s = TorsoSource.Held;
+            bool fingerGesture = FingerPoseL == "point" || FingerPoseL == "open" || FingerPoseR == "point" || FingerPoseR == "open";
+            if (ChestValid)
+            {
+                yaw = Compass.YawOf(Flat(f.Chest.Rotation * Vector3.forward)) - Cal.chestYawOffset; s = TorsoSource.ChestTracker;
+            }
+            else if (LeftTrackerValid && RightTrackerValid && !fingerGesture)
+            {
+                Vector3 hl = Hand(f, true), hr = Hand(f, false);
+                Vector3 b = Flat(hr - hl);
+                if (b.magnitude >= Cfg.baselineMin && b.magnitude <= Cfg.baselineMax && Mathf.Abs(hr.y - hl.y) <= Cfg.baselineMaxDy)
+                {
+                    float y = Compass.YawOf(Vector3.Cross(b.normalized, Vector3.up));
+                    // > 135 deg from the last reliable heading means crossed hands or swapped roles: reject.
+                    if (Mathf.Abs(Mathf.DeltaAngle(y, BodyYaw)) <= 135f) { yaw = y; s = TorsoSource.HandsBaseline; }
+                    else LastNote = "torso: crossed/swapped hands rejected";
+                }
+            }
+            bool stable = false;
+            if (yaw != null)
+            {
+                if (torsoCandSince < 0 || Mathf.Abs(Mathf.DeltaAngle(yaw.Value, torsoCandYaw)) > Cfg.torsoStableDeg) { torsoCandYaw = yaw.Value; torsoCandSince = t; }
+                stable = s == TorsoSource.ChestTracker || t - torsoCandSince >= Cfg.torsoStableTime;
+            }
+            else torsoCandSince = -1;
+
+            if (!stable)
+            {
+                // Keep the last reliable heading on ambiguous samples.
+                if (TorsoSrc == TorsoSource.ChestTracker || TorsoSrc == TorsoSource.HandsBaseline) { TorsoSrc = TorsoSource.Held; TorsoHeldSince = t; }
+                return;
+            }
+            BodyYaw = yaw.Value; TorsoSrc = s;
+            if (Compass.AngleToAxis(BodyYaw, BodyAxis) > Cfg.axisSwitchDeg)
+            {
+                BodyAxis = Compass.AxisOfYaw(BodyYaw);
+                orders.Add(Order.Of(OrderKind.BodyAxis, src, BodyAxis));
+            }
+        }
+
+        public static string FingerPose(HandJoints j)
+        {
+            bool Ext(Vector3 prox, Vector3 tip) => (tip - j.Wrist).magnitude - (prox - j.Wrist).magnitude > 0.045f;
+            bool Curl(Vector3 prox, Vector3 tip) => (tip - j.Wrist).magnitude - (prox - j.Wrist).magnitude < 0.025f;
+            bool ie = Ext(j.IndexProximal, j.IndexTip), me = Ext(j.MiddleProximal, j.MiddleTip), re = Ext(j.RingProximal, j.RingTip), le = Ext(j.LittleProximal, j.LittleTip);
+            if (ie && Curl(j.MiddleProximal, j.MiddleTip) && Curl(j.RingProximal, j.RingTip) && Curl(j.LittleProximal, j.LittleTip)) return "point";
+            if (ie && me && re && le) return "open";
+            return "other";
+        }
+
+        void ExpireIfNeeded(List<Order> orders, string selectedId, string src, double t, bool armBusy)
+        {
+            bool fingers = LeftJointsValid || RightJointsValid;
+            if (fingers) { fingersLostSince = -1; return; }
+            if (fingersLostSince < 0) fingersLostSince = t;
+            pointId = null; palmHist.Clear(); PointCandidate = "";
+            if (selectedId != null && t - fingersLostSince >= Cfg.fingerLossGrace)
+                orders.Add(new Order { Kind = OrderKind.Expire, Source = src, Detail = "finger tracking lost" });
+        }
+
+        void FingerGestures(BodyFrame f, double t, List<Order> orders, Func<Vector3, Vector3, List<string>> query, Func<string, Vector3?> travelDir, string selectedId, string src)
+        {
+            // Pointing: either hand with valid joints.
+            HandJoints? pj = null;
+            if (LeftJointsValid && FingerPoseL == "point") pj = f.LeftJoints; else if (RightJointsValid && FingerPoseR == "point") pj = f.RightJoints;
+            if (pj.HasValue && query != null)
+            {
+                var j = pj.Value;
+                var hits = query(j.IndexTip, (j.IndexTip - j.IndexProximal).normalized);
+                if (hits.Count > 1) { PointCandidate = "ambiguous: " + string.Join(",", hits); pointId = null; orders.Add(new Order { Kind = OrderKind.Expire, Source = src, Detail = "ambiguous hit" }); }
+                else if (hits.Count == 1)
+                {
+                    if (pointId != hits[0]) { pointId = hits[0]; pointSince = t; }
+                    PointCandidate = pointId;
+                    if (t - pointSince >= Cfg.pointStableTime && selectedId != pointId) { orders.Add(Order.Of(OrderKind.Select, src, id: pointId)); pointSince = double.MaxValue; }
+                }
+                else { pointId = null; PointCandidate = "no target"; }
+            }
+            else { pointId = null; if (PointCandidate != "") PointCandidate = ""; }
+
+            // Beckon: open hand comes toward the wearer, then sweeps toward the selected car's travel direction.
+            HandJoints? oj = null;
+            if (RightJointsValid && FingerPoseR == "open") oj = f.RightJoints; else if (LeftJointsValid && FingerPoseL == "open") oj = f.LeftJoints;
+            if (oj == null || selectedId == null || t < beckonCooldownUntil) { palmHist.Clear(); return; }
+            var travel = travelDir?.Invoke(selectedId);
+            if (travel == null) { palmHist.Clear(); return; }
+            palmHist.Add((t, oj.Value.Palm));
+            while (palmHist.Count > 0 && t - palmHist[0].t > Cfg.beckonWindow * 2) palmHist.RemoveAt(0);
+            Vector3 neck = Neck(f);
+            // find a toward-body phase followed by a sweep phase
+            for (int a = 0; a < palmHist.Count; a++)
+            {
+                float da = Flat(palmHist[a].p - neck).magnitude;
+                for (int b = a + 1; b < palmHist.Count; b++)
+                {
+                    if (palmHist[b].t - palmHist[a].t > Cfg.beckonWindow) break;
+                    if (da - Flat(palmHist[b].p - neck).magnitude < Cfg.beckonToward) continue;
+                    for (int c = b + 1; c < palmHist.Count; c++)
+                    {
+                        if (palmHist[c].t - palmHist[b].t > Cfg.beckonWindow) break;
+                        if (Vector3.Dot(Flat(palmHist[c].p - palmHist[b].p), Flat(travel.Value).normalized) >= Cfg.beckonSweep)
+                        {
+                            orders.Add(Order.Of(OrderKind.Beckon, src, id: selectedId));
+                            palmHist.Clear(); beckonCooldownUntil = t + 1.0; return;
+                        }
+                    }
+                }
+            }
+        }
+
+        public static Vector3 Flat(Vector3 v) => new Vector3(v.x, 0, v.z);
+
+        // Valid = reported valid by the runtime AND updated recently. A pose the runtime stopped updating
+        // (frozen at its old position) is lost; a stationary pose that keeps updating is valid.
+        bool Fresh(bool valid, float age) => valid && age < Cfg.staleAfter;
+    }
+}

@@ -1,0 +1,512 @@
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Text;
+using UnityEngine;
+
+namespace TrafficDemo
+{
+    public enum Scenario { FullDemo, SingleCarMilestone }
+
+    // Scene entry point: owns the traffic model, recognizer, input selection, visuals, HUD and log.
+    public sealed class TrafficDemoRunner : MonoBehaviour
+    {
+        [Header("Scene")]
+        public Scenario scenario = Scenario.FullDemo;
+        public int seed = 7;
+        public bool autoSpawn = true;
+        public SimConfig sim = new SimConfig();
+        public GestureConfig gestures = new GestureConfig();
+
+        [Header("Vehicle models (Golf, Van, Land Cruiser)")]
+        public GameObject[] carModels = new GameObject[0];
+        public static readonly float[] DefaultModelLengths = { 4.25f, 4.9f, 4.95f };
+        public float[] modelLengths = (float[])DefaultModelLengths.Clone();
+        // Verified with XR Labs > Traffic Demo > Report Model Bounds (Logs/TrafficDemo/model_preview.png): red marker = travel direction.
+        public static readonly float[] DefaultModelYawOffsets = { 0f, 180f, 180f };
+        public float[] modelYawOffsets = (float[])DefaultModelYawOffsets.Clone();
+        public Material baseMaterial, lineMaterial;
+
+        [Header("Rig")]
+        public Transform officer;          // avatar root at the junction centre
+        public Camera rigCamera;           // headset camera, driven by the live source
+        public Camera spectatorCamera;
+        public MonoBehaviour liveSource;   // IBodyInputSource (TrafficDemo.XR.LiveXRInputSource), optional
+
+        public DemoPipeline Pipeline { get; private set; }
+        public TrafficSim Sim => Pipeline.Sim;
+        public TrafficController Control => Pipeline.Control;
+        public GestureRecognizer Recognizer => Pipeline.Recognizer;
+        public SyntheticBody Synth => Pipeline.Synth;
+        public string ActiveSource { get; private set; } = "";
+        public string LogPath => log?.Path;
+        public BodyFrame LastFrame { get; private set; }
+
+        SessionLog log; System.Random rng; StreamWriter diag; double nextDiag; bool[] lastValid = new bool[6]; float acc; double nextSample; readonly double[] nextSpawn = new double[4];
+        int simEventsSeen, ctlEventsSeen; double beckonEndAt = -1; int pointCycle;
+        bool showHelp = true, showDiag; string note = ""; float noteAt = -10f; string lastNote = "";
+        SpectatorView SpecView => spectatorCamera ? spectatorCamera.GetComponent<SpectatorView>() : null;
+        readonly Dictionary<string, CarView> views = new Dictionary<string, CarView>();
+        readonly TextMesh[] boards = new TextMesh[4]; TextMesh hmdHud;
+        LineRenderer armL, armR, pointRay; Transform torsoVis, headVis;
+        Font font; const float Step = 0.02f;
+
+        IBodyInputSource Live => liveSource as IBodyInputSource;
+
+        void Awake()
+        {
+            font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+            if (spectatorCamera && !spectatorCamera.GetComponent<SpectatorView>()) spectatorCamera.gameObject.AddComponent<SpectatorView>().officer = officer;
+            BuildStaticVisuals();
+            ResetDemo();
+        }
+
+        void OnDestroy() => CloseLogs();
+        public void CloseLogs() { log?.Dispose(); log = null; diag?.Dispose(); diag = null; }
+        void OnApplicationPause(bool p) { if (p) log?.Flush(); }
+
+        public void ResetDemo()
+        {
+            foreach (var v in views.Values) Destroy(v.root);
+            views.Clear();
+            Pipeline = new DemoPipeline(sim, gestures, Pipeline?.Recognizer.Cal);
+            rng = new System.Random(seed);
+            simEventsSeen = ctlEventsSeen = 0; acc = 0; nextSample = 0; beckonEndAt = -1;
+            Stage();
+            OpenLog();
+        }
+
+        void OpenLog()
+        {
+            log?.Dispose();
+            bool live = Live != null && Live.IsAvailable;
+            ActiveSource = live ? "LIVE_XR" : "EDITOR_REHEARSAL";
+            string dir = Application.isEditor ? Path.GetFullPath(Path.Combine(Application.dataPath, "../Logs/TrafficDemo")) : Path.Combine(Application.persistentDataPath, "TrafficDemoLogs");
+            string build = $"{Application.version}|{Application.buildGUID}|{Application.platform}|{(Application.isEditor ? "editor" : "player")}|{Application.unityVersion}";
+            log = new SessionLog(dir, ActiveSource, build);
+            log.Row(0, "session_start", Recognizer, Control, "", "", $"scenario={scenario};seed={seed};source={ActiveSource}");
+            diag?.Dispose();
+            diag = new StreamWriter(new FileStream(Path.Combine(dir, $"DIAG_{ActiveSource}_{log.SessionId}.txt"), FileMode.Create, FileAccess.Write, FileShare.ReadWrite));
+            nextDiag = 0;
+            Diag(0, $"build={build} source={ActiveSource} xrDeviceActive={UnityEngine.XR.XRSettings.isDeviceActive} xrDevice='{UnityEngine.XR.XRSettings.loadedDeviceName}' device='{SystemInfo.deviceModel}' os/firmware='{SystemInfo.operatingSystem}' csv={log.Path}");
+            Diag(0, live ? "Editor simulation keys: DISABLED (live input)" : "Editor simulation: ACTIVE (synthetic body, keyboard) - not headset data");
+        }
+
+        void Stage()
+        {
+            for (int i = 0; i < 4; i++) nextSpawn[i] = 8 + i * 1.7;
+            if (scenario == Scenario.SingleCarMilestone) { SpawnCar(Approach.North, 0); return; }
+            // Beat 1: South is already at its line when East (on South's right) approaches: South yields until East has passed.
+            // North and West join from t=8 s via auto-spawn.
+            Sim.Spawn(Approach.South, 0, modelLengths[0], Sim.StopLineS - 2f, 0f); SpawnCar(Approach.East, 16f);
+        }
+
+        Vehicle SpawnCar(Approach a, float s)
+        {
+            int m = carModels.Length > 0 ? rng.Next(carModels.Length) : rng.Next(3);
+            float len = m < modelLengths.Length ? modelLengths[m] : 4.3f;
+            return Sim.Spawn(a, m, len, s);
+        }
+
+        void AutoSpawn(double t)
+        {
+            if (!autoSpawn) return;
+            if (scenario == Scenario.SingleCarMilestone)
+            {
+                if (Sim.Vehicles.All(v => v.Phase == VehiclePhase.Cleared) && t > nextSpawn[0]) { SpawnCar(Approach.North, 0); nextSpawn[0] = t + 3; }
+                else if (Sim.Vehicles.Any(v => v.Phase != VehiclePhase.Cleared)) nextSpawn[0] = t + 3;
+                return;
+            }
+            for (int i = 0; i < 4; i++)
+            {
+                if (t < nextSpawn[i]) continue;
+                var a = (Approach)i;
+                var queue = Sim.Vehicles.Where(v => v.From == a && v.Phase == VehiclePhase.Approaching).ToList();
+                float lastRear = queue.Count == 0 ? float.MaxValue : queue.Min(v => v.S - v.Length);
+                if (queue.Count < 3 && lastRear > 8f) SpawnCar(a, 0f);
+                nextSpawn[i] = t + 6 + rng.NextDouble() * 3;
+            }
+        }
+
+        void Update()
+        {
+            // A script recompile during Play (Unity's default for script changes) drops the non-serialized simulation state.
+            if (Pipeline == null) { Debug.LogWarning("[TrafficDemo] Scripts were recompiled during Play mode: stop and press Play again."); enabled = false; return; }
+            bool live = Live != null && Live.IsAvailable;
+            if ((live ? "LIVE_XR" : "EDITOR_REHEARSAL") != ActiveSource) OpenLog();
+            if (rigCamera) rigCamera.enabled = live;
+            if (spectatorCamera) spectatorCamera.enabled = !live || !Application.isMobilePlatform;
+            HandleKeys(live);
+            acc += Mathf.Min(Time.deltaTime, 0.1f);
+            while (acc >= Step) { acc -= Step; StepOnce(Step, live); }
+            UpdateVisuals();
+        }
+
+        public void StepOnce(float dt, bool live)
+        {
+            double t = Sim.Time + dt;
+            var f = new BodyFrame { Time = t };
+            if (live) { if (!Live.Fill(f, Recognizer.Cal)) f.Source = "LIVE_XR(no frame)"; else f.Source = "LIVE_XR"; }
+            else { f = Synth.Frame(t); if (beckonEndAt > 0 && t > beckonEndAt) { Synth.Right = SynthArm.Down; Synth.HeadYawOffset = 0; beckonEndAt = -1; } }
+            LastFrame = f;
+            if (live) for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) { log.Row(t, "xr_event", Recognizer, Control, "", "", e); Diag(t, "EVENT " + e); }
+            AutoSpawn(t);
+            foreach (var (o, ok) in Pipeline.Step(dt, f, !(live && Live.CalibrationRunning)))
+                if (o.Kind != OrderKind.Expire) log.Row(t, ok ? "order_accepted" : "order_rejected", Recognizer, Control, o.ToString(), o.VehicleId, Control.LastRejection);
+            DrainEvents();
+            if (t >= nextSample) { nextSample = t + 0.2; log.Row(t, "sample", Recognizer, Control, "", "", Recognizer.LastNote); }
+            if (t >= nextDiag) { nextDiag = t + 1.0; Diag(t, "SNAPSHOT\n" + HudText(true)); }
+            TrackValidity(t);
+        }
+
+        void DrainEvents()
+        {
+            for (; simEventsSeen < Sim.Events.Count; simEventsSeen++) { var e = Sim.Events[simEventsSeen]; log.Row(e.Time, e.Kind, Recognizer, Control, "", e.VehicleId, e.Detail); }
+            for (; ctlEventsSeen < Control.Events.Count; ctlEventsSeen++) { var e = Control.Events[ctlEventsSeen]; log.Row(e.Time, e.Kind, Recognizer, Control, "", e.VehicleId, e.Detail); }
+        }
+
+        // Editor keys only move the synthetic body; orders still come from the recognizer.
+        void HandleKeys(bool live)
+        {
+            if (Input.GetKeyDown(KeyCode.F1)) showHelp = !showHelp;
+            if (Input.GetKeyDown(KeyCode.R)) { ResetDemo(); note = "reset"; return; }
+            if (Input.GetKeyDown(KeyCode.M)) { scenario = scenario == Scenario.FullDemo ? Scenario.SingleCarMilestone : Scenario.FullDemo; ResetDemo(); return; }
+            if (Input.GetKeyDown(KeyCode.E)) { log.Flush(); note = "log flushed: " + log.Path; }
+            if (Input.GetKeyDown(KeyCode.C))
+            {
+                if (live) Live.BeginCalibration(Recognizer);
+                else { Recognizer.Cal.forwardYaw = 0; Recognizer.Cal.calibrated = true; Recognizer.ResetState(0); Synth.BodyYaw = 0; Synth.Neutral(); note = "rehearsal calibrated: facing north"; }
+                log.Row(Sim.Time, "calibration_start", Recognizer, Control, "", "", ActiveSource);
+            }
+            // View-only keys (no orders): camera and diagnostics, allowed in live mode too.
+            if (Input.GetKeyDown(KeyCode.V) && SpecView) { SpecView.Next(); note = "camera: " + SpecView.Name; }
+            if (Input.GetKeyDown(KeyCode.F2)) showDiag = !showDiag;
+            if (live)
+            {
+                if (Input.anyKeyDown && !Input.GetKeyDown(KeyCode.C) && !Input.GetKeyDown(KeyCode.F1) && !Input.GetKeyDown(KeyCode.E) && !Input.GetKeyDown(KeyCode.V) && !Input.GetKeyDown(KeyCode.F2)) note = "LIVE_XR active: rehearsal keys disabled (no keyboard substitution)";
+                return;
+            }
+            var s = Synth;
+            if (Input.GetKeyDown(KeyCode.Alpha1)) { s.Neutral(); note = "neutral"; }
+            if (Input.GetKeyDown(KeyCode.Alpha2)) { s.Right = SynthArm.Up; note = "raise right arm"; }
+            if (Input.GetKeyDown(KeyCode.Alpha3)) { s.Left = s.Right = SynthArm.Side; note = "both arms horizontal"; }
+            if (Input.GetKeyDown(KeyCode.Alpha4)) { s.Left = SynthArm.Side; s.Right = SynthArm.Down; note = "left arm horizontal"; }
+            if (Input.GetKeyDown(KeyCode.Alpha5)) { s.Left = s.Right = SynthArm.Down; note = "lower arms"; }
+            if (Input.GetKeyDown(KeyCode.H)) { s.HeadYawOffset = s.HeadYawOffset == 0 ? 70 : 0; note = "head turn " + s.HeadYawOffset; }
+            if (Input.GetKeyDown(KeyCode.B)) { s.BodyYaw = Mathf.Repeat(s.BodyYaw + 90, 360); s.Left = s.Right = SynthArm.Down; note = "body quarter turn -> yaw " + s.BodyYaw; }
+            if (Input.GetKeyDown(KeyCode.S)) { s.Right = SynthArm.Scratch; note = "head scratch (should not trigger)"; }
+            if (Input.GetKeyDown(KeyCode.X)) { s.Right = SynthArm.Reach; note = "ordinary reach (should not trigger)"; }
+            if (Input.GetKeyDown(KeyCode.F)) { s.FingersLost = !s.FingersLost; note = "finger tracking " + (s.FingersLost ? "LOST" : "restored"); }
+            if (Input.GetKeyDown(KeyCode.T)) { s.TrackersLost = !s.TrackersLost; note = "hand trackers " + (s.TrackersLost ? "LOST" : "restored"); }
+            if (Input.GetKeyDown(KeyCode.P)) PointAtNext();
+            if (Input.GetKeyDown(KeyCode.N)) ReturnToNormal();
+            if (Input.GetKeyDown(KeyCode.K))
+            {
+                string id = Control.SelectedId;
+                Pipeline.Beckon(); beckonEndAt = Sim.Time + 1.3; note = "beckon" + (id == null ? " (no target selected)" : " " + id);
+            }
+        }
+
+        public bool PointAtNext()
+        {
+            var leads = new List<Vehicle>();
+            for (int i = 0; i < 4; i++) { var l = Sim.LeadOf((Approach)((i + pointCycle) % 4)); if (l != null && l.Waiting) leads.Add(l); }
+            if (leads.Count == 0) { note = "no waiting lead car to point at"; return false; }
+            var target = leads[0]; pointCycle = ((int)target.From + 1) % 4;
+            PointAt(target);
+            return true;
+        }
+
+        // Operator command (rehearsal only): lanes back to priority to the right. Not a gesture; logged with source "operator".
+        public void ReturnToNormal()
+        {
+            var o = new Order { Kind = OrderKind.Normal, Source = "operator", Detail = "N key" };
+            bool ok = Control.Apply(o, Sim.Time, Sim);
+            log.Row(Sim.Time, ok ? "order_accepted" : "order_rejected", Recognizer, Control, o.ToString(), "", "operator: return to normal");
+            note = "operator: lanes back to priority to the right";
+        }
+
+        public void PointAt(Vehicle target) { Pipeline.PointAt(target); note = "point at " + target.Id; }
+
+        // ---------------- visuals ----------------
+        sealed class CarView { public GameObject root; public TextMesh label; public Renderer roof; public LineRenderer outline; public float length; }
+
+        Material Mat(Color c) { var m = baseMaterial ? new Material(baseMaterial) : new Material(Shader.Find("Standard")); m.color = c; return m; }
+        LineRenderer Line(Transform parent, Color c, float w)
+        {
+            var go = new GameObject("line"); go.transform.SetParent(parent, false);
+            var lr = go.AddComponent<LineRenderer>(); lr.material = lineMaterial ? lineMaterial : new Material(Shader.Find("Sprites/Default"));
+            lr.startColor = lr.endColor = c; lr.startWidth = lr.endWidth = w; lr.useWorldSpace = true; lr.positionCount = 2; return lr;
+        }
+        TextMesh Text(Transform parent, Vector3 localPos, float size, Color c)
+        {
+            var go = new GameObject("text"); go.transform.SetParent(parent, false); go.transform.localPosition = localPos;
+            var tm = go.AddComponent<TextMesh>(); tm.font = font; tm.GetComponent<MeshRenderer>().sharedMaterial = font.material;
+            tm.fontSize = 48; tm.characterSize = size; tm.anchor = TextAnchor.MiddleCenter; tm.color = c; return tm;
+        }
+
+        void BuildStaticVisuals()
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                var a = (Approach)i;
+                var go = new GameObject("Board_" + a);
+                go.transform.position = Compass.FromDir(a) * 15f + Vector3.up * 6f + Vector3.Cross(Vector3.up, Compass.FromDir(a)) * -7f;
+                go.transform.rotation = Quaternion.LookRotation(Compass.FromDir(a));
+                boards[i] = Text(go.transform, Vector3.zero, 0.14f, Color.white);
+            }
+            var avatar = officer ? officer : new GameObject("Officer").transform;
+            torsoVis = GameObject.CreatePrimitive(PrimitiveType.Capsule).transform; torsoVis.SetParent(avatar, false);
+            torsoVis.localScale = new Vector3(0.45f, 0.65f, 0.3f); torsoVis.localPosition = Vector3.up * 1.05f; Destroy(torsoVis.GetComponent<Collider>());
+            torsoVis.GetComponent<Renderer>().sharedMaterial = Mat(new Color(0.1f, 0.2f, 0.55f));
+            var chest = GameObject.CreatePrimitive(PrimitiveType.Cube).transform; chest.SetParent(torsoVis, false); // chest badge shows body front
+            chest.localScale = new Vector3(0.5f, 0.25f, 0.2f); chest.localPosition = new Vector3(0, 0.25f, 0.45f); Destroy(chest.GetComponent<Collider>());
+            chest.GetComponent<Renderer>().sharedMaterial = Mat(new Color(1f, 0.85f, 0.1f));
+            headVis = GameObject.CreatePrimitive(PrimitiveType.Sphere).transform; headVis.SetParent(avatar, false);
+            headVis.localScale = Vector3.one * 0.25f; Destroy(headVis.GetComponent<Collider>());
+            headVis.GetComponent<Renderer>().sharedMaterial = Mat(new Color(0.9f, 0.75f, 0.6f));
+            var visor = GameObject.CreatePrimitive(PrimitiveType.Cube).transform; visor.SetParent(headVis, false);
+            visor.localScale = new Vector3(0.8f, 0.35f, 0.4f); visor.localPosition = new Vector3(0, 0.05f, 0.4f); Destroy(visor.GetComponent<Collider>());
+            visor.GetComponent<Renderer>().sharedMaterial = Mat(Color.black);
+            armL = Line(avatar, new Color(0.3f, 0.6f, 1f), 0.07f); armR = Line(avatar, new Color(1f, 0.4f, 0.3f), 0.07f);
+            pointRay = Line(avatar, Color.yellow, 0.02f);
+            if (rigCamera) { hmdHud = Text(rigCamera.transform, new Vector3(0, -0.05f, 1.6f), 0.0055f, Color.white); hmdHud.anchor = TextAnchor.MiddleCenter; }
+        }
+
+        static readonly Color[] ModelTints = { new Color(0.2f, 0.4f, 0.85f), new Color(0.92f, 0.92f, 0.88f), new Color(0.25f, 0.4f, 0.25f) };
+        CarView MakeCar(Vehicle v)
+        {
+            var cv = new CarView { root = new GameObject("Car_" + v.Id), length = v.Length };
+            GameObject body;
+            if (v.Model < carModels.Length && carModels[v.Model] != null)
+            {
+                body = Instantiate(carModels[v.Model]);
+                foreach (var c in body.GetComponentsInChildren<Collider>()) Destroy(c);
+                NormalizeModel(body, v.Length, v.Model < modelYawOffsets.Length ? modelYawOffsets[v.Model] : 0);
+                var tint = Mat(ModelTints[v.Model % ModelTints.Length]); // imported models have no textures: tint for identification
+                foreach (var r in body.GetComponentsInChildren<Renderer>()) r.sharedMaterials = Enumerable.Repeat(tint, r.sharedMaterials.Length).ToArray();
+            }
+            else
+            {
+                body = GameObject.CreatePrimitive(PrimitiveType.Cube); Destroy(body.GetComponent<Collider>());
+                body.transform.localScale = new Vector3(v.Width, 1.4f, v.Length); body.transform.position = Vector3.up * 0.7f;
+                body.GetComponent<Renderer>().sharedMaterial = Mat(Color.HSVToRGB((v.Model * 0.33f) % 1f, 0.6f, 0.8f));
+            }
+            body.transform.SetParent(cv.root.transform, true);
+            var roof = GameObject.CreatePrimitive(PrimitiveType.Sphere); Destroy(roof.GetComponent<Collider>());
+            roof.transform.SetParent(cv.root.transform, false); roof.transform.localPosition = Vector3.up * 2.3f; roof.transform.localScale = Vector3.one * 0.45f;
+            cv.roof = roof.GetComponent<Renderer>(); cv.roof.material = Mat(Color.green);
+            cv.label = Text(cv.root.transform, Vector3.up * 3.2f, 0.14f, Color.white);
+            cv.outline = Line(cv.root.transform, Color.yellow, 0.08f); cv.outline.useWorldSpace = false; cv.outline.loop = false;
+            Vector3 h = new Vector3(v.Width * 0.6f, 0, v.Length * 0.6f); float top = 1.9f;
+            var pts = new[] { new Vector3(-h.x, 0.05f, -h.z), new Vector3(h.x, 0.05f, -h.z), new Vector3(h.x, 0.05f, h.z), new Vector3(-h.x, 0.05f, h.z), new Vector3(-h.x, 0.05f, -h.z),
+                              new Vector3(-h.x, top, -h.z), new Vector3(h.x, top, -h.z), new Vector3(h.x, top, h.z), new Vector3(-h.x, top, h.z), new Vector3(-h.x, top, -h.z) };
+            cv.outline.positionCount = pts.Length; cv.outline.SetPositions(pts); cv.outline.enabled = false;
+            return cv;
+        }
+
+        // Scale to real length, put wheels on the ground, align the long axis with travel (+Z).
+        public static void NormalizeModel(GameObject body, float targetLength, float yawOffset)
+        {
+            body.transform.SetPositionAndRotation(Vector3.zero, Quaternion.identity);
+            var b = Bounds(body);
+            if (b.size.x > b.size.z) body.transform.rotation = Quaternion.Euler(0, 90, 0);
+            body.transform.rotation = Quaternion.Euler(0, yawOffset, 0) * body.transform.rotation;
+            b = Bounds(body);
+            float len = Mathf.Max(b.size.z, 0.01f);
+            body.transform.localScale *= targetLength / len;
+            b = Bounds(body);
+            body.transform.position -= new Vector3(b.center.x, b.min.y, b.center.z);
+        }
+        public static Bounds Bounds(GameObject go)
+        {
+            var rs = go.GetComponentsInChildren<Renderer>(); if (rs.Length == 0) return new Bounds(go.transform.position, Vector3.one);
+            var b = rs[0].bounds; foreach (var r in rs) b.Encapsulate(r.bounds); return b;
+        }
+
+        void UpdateVisuals()
+        {
+            foreach (var v in Sim.Vehicles)
+            {
+                if (!views.TryGetValue(v.Id, out var cv)) views[v.Id] = cv = MakeCar(v);
+                cv.root.transform.SetPositionAndRotation(Sim.CenterPosition(v), Quaternion.LookRotation(Compass.TravelDir(v.From)));
+                bool sel = v.Id == Control.SelectedId, released = v.Id == Control.Policy.ReleasedVehicle;
+                Color c = v.Waiting ? Color.red : v.Braking ? new Color(1f, 0.5f, 0f) : Color.green;
+                cv.roof.material.color = c;
+                cv.outline.enabled = sel;
+                cv.label.text = v.Id + (sel ? "\nSELECTED" : released ? "\nRELEASED" : v.NoReturn ? "\nclearing" : v.Waiting ? "\nSTOP" : "");
+                cv.label.color = sel ? Color.yellow : released ? Color.cyan : Color.white;
+                if (spectatorCamera && spectatorCamera.enabled) cv.label.transform.rotation = Quaternion.LookRotation(cv.label.transform.position - spectatorCamera.transform.position);
+                else if (rigCamera) cv.label.transform.rotation = Quaternion.LookRotation(cv.label.transform.position - rigCamera.transform.position);
+            }
+            foreach (var id in views.Keys.ToList()) if (Sim.Find(id) == null) { Destroy(views[id].root); views.Remove(id); }
+
+            for (int i = 0; i < 4; i++)
+            {
+                var a = (Approach)i; var st = Control.Policy.StateFor(a);
+                // Lane state only; per-car reasons are on each car label and in the F2 diagnostics.
+                int queued = Sim.Vehicles.Count(v => v.From == a && v.Waiting);
+                boards[i].text = $"{a.ToString().ToUpper()}  {StateLabel(st)}" + (queued > 0 ? $"\n{queued} waiting" : "");
+                boards[i].color = st == ApproachState.Stop ? new Color(1f, 0.35f, 0.3f) : st == ApproachState.MayDrive ? new Color(0.4f, 1f, 0.4f) : Color.white;
+                Camera cam = spectatorCamera && spectatorCamera.enabled ? spectatorCamera : rigCamera;
+                if (cam) boards[i].transform.rotation = Quaternion.LookRotation(boards[i].transform.position - cam.transform.position);
+            }
+
+            var f = LastFrame; var g = Recognizer;
+            if (f != null && f.Head.Valid)
+            {
+                headVis.position = f.Head.Position; headVis.rotation = f.Head.Rotation;
+                torsoVis.rotation = Quaternion.Euler(0, g.BodyYaw, 0);
+                torsoVis.position = new Vector3(f.Head.Position.x, 1.05f, f.Head.Position.z);
+                SetArm(armL, g.LeftTrackerValid, g.Shoulder(f, true), g.Hand(f, true));
+                SetArm(armR, g.RightTrackerValid, g.Shoulder(f, false), g.Hand(f, false));
+                HandJoints? pj = g.FingerPoseR == "point" ? f.RightJoints : g.FingerPoseL == "point" ? f.LeftJoints : (HandJoints?)null;
+                pointRay.enabled = pj.HasValue;
+                if (pj.HasValue) { pointRay.SetPosition(0, pj.Value.IndexTip); pointRay.SetPosition(1, pj.Value.IndexTip + (pj.Value.IndexTip - pj.Value.IndexProximal).normalized * 40f); }
+            }
+            if (hmdHud) { hmdHud.gameObject.SetActive(rigCamera && rigCamera.enabled); hmdHud.text = HudText(false); }
+        }
+
+        void Diag(double t, string text) { if (diag == null) return; diag.WriteLine($"[{t:0.00}s {System.DateTime.UtcNow:HH:mm:ss.fff}Z] {text}"); diag.Flush(); }
+
+        // Dropouts of each stream as the recognizer sees it (both modes).
+        void TrackValidity(double t)
+        {
+            var g = Recognizer;
+            bool[] now = { g.HeadValid, g.LeftTrackerValid, g.RightTrackerValid, g.LeftJointsValid, g.RightJointsValid, g.ChestValid };
+            string[] names = { "head", "left_tracker", "right_tracker", "left_joints", "right_joints", "chest" };
+            for (int i = 0; i < now.Length; i++)
+                if (now[i] != lastValid[i]) { lastValid[i] = now[i]; string e = $"{names[i]} {(now[i] ? "valid" : "LOST")}"; log.Row(t, "validity", g, Control, "", "", e); Diag(t, e); }
+        }
+
+        static string StateLabel(ApproachState s) => s == ApproachState.Stop ? "STOP" : s == ApproachState.MayDrive ? "MAY DRIVE" : "PRIORITY TO RIGHT";
+        static void SetArm(LineRenderer lr, bool ok, Vector3 a, Vector3 b) { lr.enabled = ok; lr.SetPosition(0, a); lr.SetPosition(1, b); }
+
+        public string HudText(bool full)
+        {
+            var g = Recognizer; var c = Control; var sb = new StringBuilder();
+            sb.AppendLine($"INPUT: {ActiveSource}   scenario: {scenario}   t={Sim.Time:0.0}s");
+            sb.AppendLine($"Order: {c.LastOrder}  [{c.LastOrderSource}]   Pose now: {g.RawPose}");
+            sb.AppendLine($"Lane policy: {c.Policy.Describe()}");
+            string held = g.TorsoSrc == TorsoSource.Held ? $" (held {Sim.Time - g.TorsoHeldSince:0.0}s)" : "";
+            sb.AppendLine($"Body: {g.BodyYaw:0}deg axis {(g.BodyAxis == Axis.NorthSouth ? "N/S" : "E/W")}  source {g.TorsoSrc}{held}");
+            sb.AppendLine($"Selected: {c.SelectedId ?? "-"}   pointing: {g.PointCandidate}");
+            sb.AppendLine($"Valid  head:{Y(g.HeadValid)} trkL:{Y(g.LeftTrackerValid)} trkR:{Y(g.RightTrackerValid)} jointsL:{Y(g.LeftJointsValid)}({g.FingerPoseL}) jointsR:{Y(g.RightJointsValid)}({g.FingerPoseR}) chest:{Y(g.ChestValid)}");
+            if (!string.IsNullOrEmpty(c.LastRejection)) sb.AppendLine(c.LastRejection);
+            if (Live != null && (Live.IsAvailable || full)) { sb.AppendLine(Live.StatusText); if (Live.CalibrationRunning) sb.AppendLine(">> " + Live.CalibrationPrompt); }
+            if (full)
+            {
+                if (note != "") sb.AppendLine("> " + note);
+                sb.AppendLine($"Log: {log?.Path}");
+            }
+            return sb.ToString();
+        }
+        static string Y(bool b) => b ? "OK" : "--";
+
+        // ---------------- spectator HUD (jury view) ----------------
+        GUIStyle sTitle, sBig, sSmall, sBody, sChip, sBadge; Texture2D white;
+        static readonly Color Panel = new Color(0.06f, 0.07f, 0.09f, 0.82f), Red = new Color(0.92f, 0.26f, 0.24f), Green = new Color(0.27f, 0.78f, 0.38f),
+            Amber = new Color(0.98f, 0.70f, 0.18f), Grey = new Color(0.62f, 0.66f, 0.72f), Cyan = new Color(0.30f, 0.80f, 0.95f);
+
+        void Styles(float k)
+        {
+            if (white == null) { white = new Texture2D(1, 1); white.SetPixel(0, 0, Color.white); white.Apply(); }
+            GUIStyle S(int size, FontStyle fs, TextAnchor an) => new GUIStyle(GUI.skin.label) { fontSize = Mathf.RoundToInt(size * k), fontStyle = fs, alignment = an, richText = true, wordWrap = false, normal = { textColor = Color.white } };
+            sTitle = S(20, FontStyle.Bold, TextAnchor.MiddleLeft); sBig = S(30, FontStyle.Bold, TextAnchor.MiddleCenter);
+            sSmall = S(13, FontStyle.Normal, TextAnchor.UpperLeft); sBody = S(15, FontStyle.Normal, TextAnchor.UpperLeft);
+            sChip = S(14, FontStyle.Bold, TextAnchor.MiddleCenter); sBadge = S(13, FontStyle.Bold, TextAnchor.MiddleCenter);
+            sSmall.wordWrap = sBody.wordWrap = true;
+        }
+        void Fill(Rect r, Color c) { var o = GUI.color; GUI.color = c; GUI.DrawTexture(r, white); GUI.color = o; }
+        static string Hex(Color c) => "#" + ColorUtility.ToHtmlStringRGB(c);
+
+        void OnGUI()
+        {
+            if (spectatorCamera == null || !spectatorCamera.enabled || Pipeline == null) return;
+            float k = Mathf.Clamp(Screen.height / 1080f, 0.6f, 2f); Styles(k);
+            float m = 16 * k, W = Screen.width, H = Screen.height;
+            var g = Recognizer; var c = Control; var pol = c.Policy;
+
+            // title + input badge
+            var title = new Rect(m, m, 360 * k, 64 * k); Fill(title, Panel);
+            GUI.Label(new Rect(title.x + 14 * k, title.y + 6 * k, 340 * k, 30 * k), "TRAFFIC OFFICER  <color=#8fa3b8>VR</color>", sTitle);
+            bool liveSrc = ActiveSource == "LIVE_XR";
+            var badge = new Rect(title.x + 14 * k, title.y + 36 * k, 150 * k, 20 * k); Fill(badge, liveSrc ? Green : Amber);
+            GUI.Label(badge, liveSrc ? "LIVE  VIVE FOCUS 3" : "EDITOR REHEARSAL", sBadge);
+            GUI.Label(new Rect(badge.xMax + 10 * k, badge.y, 180 * k, 20 * k), $"<color=#8fa3b8>t = {Sim.Time:0.0} s   cam: {(SpecView ? SpecView.Name : "-")}</color>", sSmall);
+
+            // current lane order (centre)
+            string order; Color oc;
+            if (pol.Mode == PolicyMode.GeneralStop) { order = "GENERAL STOP — ALL ROADS"; oc = Red; }
+            else if (pol.Mode == PolicyMode.Directional) { order = pol.StopAxis == Axis.NorthSouth ? "NORTH–SOUTH STOP   ·   EAST–WEST GO" : "EAST–WEST STOP   ·   NORTH–SOUTH GO"; oc = Amber; }
+            else { order = "PRIORITY TO THE RIGHT"; oc = Grey; }
+            var ob = new Rect(W * 0.5f - 330 * k, m, 660 * k, 84 * k); Fill(ob, Panel); Fill(new Rect(ob.x, ob.yMax - 4 * k, ob.width, 4 * k), oc);
+            GUI.Label(new Rect(ob.x, ob.y + 4 * k, ob.width, 46 * k), $"<color={Hex(oc)}>{order}</color>", sBig);
+            string rel = pol.ReleasedVehicle != null ? $"   ·   released: <color={Hex(Cyan)}>{pol.ReleasedVehicle}</color>" : c.SelectedId != null ? $"   ·   selected: <color=#ffe14d>{c.SelectedId}</color>" : "";
+            GUI.Label(new Rect(ob.x, ob.y + 50 * k, ob.width, 24 * k), $"<color=#b9c4d0>last order: {c.LastOrder}  [{c.LastOrderSource}]{rel}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+
+            // lane chips (compass)
+            float cs = 64 * k; var cb = new Rect(W - m - cs * 3 - 20 * k, m, cs * 3 + 20 * k, cs * 3 + 52 * k); Fill(cb, Panel);
+            Vector2 ctr = new Vector2(cb.x + cb.width / 2, cb.y + 10 * k + cs * 1.5f);
+            Fill(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), new Color(1, 1, 1, 0.06f));
+            GUI.Label(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), $"<color=#8fa3b8>{(g.BodyAxis == Axis.NorthSouth ? "faces\nN/S" : "faces\nE/W")}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+            Vector2[] off = { new Vector2(0, -1), new Vector2(1, 0), new Vector2(0, 1), new Vector2(-1, 0) };
+            for (int i = 0; i < 4; i++)
+            {
+                var a = (Approach)i; var st = pol.StateFor(a);
+                Color col = st == ApproachState.Stop ? Red : st == ApproachState.MayDrive ? Green : new Color(0.35f, 0.39f, 0.45f);
+                var r = new Rect(ctr.x + off[i].x * cs - cs * 0.5f + 2 * k, ctr.y + off[i].y * cs - cs * 0.5f + 2 * k, cs - 4 * k, cs - 4 * k);
+                Fill(r, col);
+                int q = Sim.Vehicles.Count(v => v.From == a && v.Phase == VehiclePhase.Approaching);
+                GUI.Label(r, $"{a.ToString()[0]}\n<size={Mathf.RoundToInt(11 * k)}>{(st == ApproachState.Stop ? "STOP" : st == ApproachState.MayDrive ? "GO" : "YIELD")} · {q}</size>", sChip);
+            }
+            int passed = Sim.Events.Count(e => e.Kind == "clear");
+            GUI.Label(new Rect(cb.x + 10 * k, cb.yMax - 36 * k, cb.width - 20 * k, 30 * k), $"<color=#b9c4d0>cars through: {passed}   on screen: {Sim.Vehicles.Count}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+
+            // officer status (bottom-left)
+            var sb = new Rect(m, H - m - 128 * k, 420 * k, 128 * k); Fill(sb, Panel);
+            string Dot(bool ok, string n) => $"<color={Hex(ok ? Green : Red)}>●</color> {n}";
+            string torso = g.TorsoSrc == TorsoSource.Held ? $"held {Sim.Time - g.TorsoHeldSince:0.0}s" : g.TorsoSrc.ToString();
+            GUI.Label(new Rect(sb.x + 14 * k, sb.y + 8 * k, sb.width - 28 * k, sb.height - 12 * k),
+                $"<b>OFFICER</b>   pose: <b>{g.RawPose}</b>\n" +
+                $"body {g.BodyYaw:0}° ({(g.BodyAxis == Axis.NorthSouth ? "N/S" : "E/W")}, {torso})   pointing: {(string.IsNullOrEmpty(g.PointCandidate) ? "-" : g.PointCandidate)}\n" +
+                $"{Dot(g.HeadValid, "head")}   {Dot(g.LeftTrackerValid, "tracker L")}   {Dot(g.RightTrackerValid, "tracker R")}\n" +
+                $"{Dot(g.LeftJointsValid, "fingers L")} ({g.FingerPoseL})   {Dot(g.RightJointsValid, "fingers R")} ({g.FingerPoseR})" +
+                (Live != null && Live.CalibrationRunning ? $"\n<color={Hex(Amber)}>{Live.CalibrationPrompt}</color>" : ""), sBody);
+
+            // toast for the latest action / rejection
+            if (note != lastNote) { lastNote = note; noteAt = Time.unscaledTime; }
+            string toast = !string.IsNullOrEmpty(c.LastRejection) && Time.unscaledTime - noteAt > 2.5f ? "" : note;
+            if (!string.IsNullOrEmpty(toast) && Time.unscaledTime - noteAt < 2.5f)
+            {
+                var tr = new Rect(W * 0.5f - 260 * k, H - m - 44 * k, 520 * k, 36 * k); Fill(tr, Panel);
+                GUI.Label(tr, toast, new GUIStyle(sBody) { alignment = TextAnchor.MiddleCenter, wordWrap = false });
+            }
+
+            // key help (bottom-right)
+            if (showHelp)
+            {
+                var hb = new Rect(W - m - 380 * k, H - m - 300 * k, 380 * k, 300 * k); Fill(hb, Panel);
+                GUI.Label(new Rect(hb.x + 14 * k, hb.y + 8 * k, hb.width - 28 * k, hb.height - 12 * k),
+                    (liveSrc ? "<b>LIVE</b>: orders come only from the headset.\nC calibrate   V camera   F2 diagnostics   F1 help\n" :
+                    "<b>REHEARSAL KEYS</b> <color=#8fa3b8>(drive a synthetic officer)</color>\n" +
+                    "<b>1</b> neutral   <b>2</b> raise right arm (general stop)\n" +
+                    "<b>3</b> both arms horizontal   <b>4</b> left arm horizontal\n" +
+                    "<b>5</b> lower arms   <b>H</b> head turn (view only)\n" +
+                    "<b>B</b> body quarter turn   <b>P</b> point at waiting car\n" +
+                    "<b>K</b> beckon   <b>S</b> head scratch   <b>X</b> reach\n" +
+                    "<b>F</b> finger loss   <b>T</b> tracker loss   <b>C</b> calibrate\n" +
+                    "<b>N</b> operator: back to priority to the right\n" +
+                    "<b>R</b> reset   <b>M</b> milestone/full   <b>E</b> flush log\n" +
+                    "<b>V</b> camera view   <b>F2</b> diagnostics   <b>F1</b> hide help"), sSmall);
+            }
+
+            // full diagnostics (F2)
+            if (showDiag)
+            {
+                var db = new Rect(m, title.yMax + 8 * k, Mathf.Min(820 * k, W - 2 * m), H - title.yMax - 150 * k - m); Fill(db, new Color(0, 0, 0, 0.85f));
+                GUI.Label(new Rect(db.x + 10 * k, db.y + 6 * k, db.width - 20 * k, db.height - 12 * k), HudText(true), sSmall);
+            }
+        }
+    }
+}

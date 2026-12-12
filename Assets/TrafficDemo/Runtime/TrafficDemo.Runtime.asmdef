@@ -1,0 +1,6 @@
+{
+  "name": "TrafficDemo.Runtime",
+  "rootNamespace": "TrafficDemo",
+  "references": [],
+  "autoReferenced": true
+}
