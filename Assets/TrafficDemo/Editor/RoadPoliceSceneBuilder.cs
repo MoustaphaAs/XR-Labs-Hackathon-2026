@@ -33,6 +33,16 @@ namespace TrafficDemo.EditorTools
 
         public static void BuildBothBatch() => Run(BuildBoth);
 
+        [MenuItem("XR Labs/Road Police/Open Game Scene")]
+        public static void OpenGame() { if (EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) EditorSceneManager.OpenScene(FullScene); }
+
+        [MenuItem("XR Labs/Road Police/Play Game Scene")]
+        public static void PlayGame()
+        {
+            if (!EditorSceneManager.SaveCurrentModifiedScenesIfUserWantsTo()) return;
+            EditorSceneManager.OpenScene(FullScene); EditorApplication.isPlaying = true;
+        }
+
         static void Build(bool light)
         {
             string cityPrefab = CityEnvironmentBuilder.PrefabPath(light);
