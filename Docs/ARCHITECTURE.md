@@ -33,13 +33,40 @@ Everything above the runner is plain C# with no `MonoBehaviour`, so the EditMode
 | `Runtime/TrafficDemoRunner.cs` | scene runner for both scenes; monochrome vehicle feedback when `monochrome` is on |
 | `Runtime/GameDirector.cs` | game state machine, menu pages, tutorial staging, ghost, avatars, world HUD, spectator overlay |
 | `Runtime/WorldPanel.cs`, `RayCursor.cs` | world-space panels and buttons, ray hit test, hand-ray cursor |
-| `Runtime/OfficerAvatar.cs` | two-bone arm IK, head, finger curls for the CC_Base (Male_13) and Mixamo (Start Plank) rigs |
+| `Runtime/OfficerAvatar.cs` | arm IK, wrist rotation, measured finger joints, height/arm calibration, smoothing |
+| `Runtime/HandPoseMath.cs` | 26-joint hand: palm normal, hand frame, finger flexion, joint limits, synthetic hand builder |
+| `Runtime/LiveCalibration.cs` | the guided 8-step calibration (pure logic, tested without a headset) |
+| `Runtime/HandSkeletonOverlay.cs` | debug bones on the tracked joints and tracker axes |
+| `Runtime/DeskInput.cs` | desktop keys and mouse through whichever input backend is active |
 | `Runtime/VehicleFactory.cs` | procedural monochrome box truck |
 | `Runtime/SpectatorView.cs` | jury cameras: overview, behind officer, top-down, orbit, officer's eyes |
-| `XR/LiveXRInputSource.cs` | Focus 3 head, Ultimate Tracker wrists, XR Hands joints (incl. thumb tip for pinch) |
+| `XR/LiveXRInputSource.cs` | Focus 3 head, Ultimate Tracker wrists, all 26 XR Hands joints, guided calibration, diagnostics |
 | `Editor/CityEnvironmentBuilder.cs` | imports `City_1_Map_FBX.fbx`, extracts its 163 textures, bakes Full/Light city prefabs |
 | `Editor/RoadPoliceSceneBuilder.cs` | builds `RoadPoliceCity.unity` and `RoadPoliceCity_Light.unity`, game config, builds |
 | `Shaders/Mono.shader`, `MonoGhost.shader` | luminance-only lit shader with shadows; translucent rim-lit ghost |
+
+## Hybrid hand tracking (Ultimate Trackers + Focus 3 cameras)
+
+| Source | Used for | Code |
+|---|---|---|
+| Ultimate Tracker on each wrist (`<ViveXRTracker>{Ultimate Tracker N}`) | wrist position and rotation, large arm movements, arms above the head or sideways (outside the cameras' view), all arm-based orders | `LiveXRInputSource.PollCandidates` |
+| Focus 3 optical hand tracking via **VIVE XR Hand Tracking** -> Unity **XR Hands** (`XRHandSubsystem`) | all 26 joints per hand with per-joint validity: fingers, thumb, pointing, open/closed, pinch, palm orientation, beckon, whistle | `LiveXRInputSource.Joints` |
+| Headset | head pose, camera | `LiveXRInputSource.Head` / `DriveCamera` |
+
+* **One coordinate system, one transform.** VIVE's provider locates hand joints in the current app space, the same space as the head and the tracker devices. Every pose gets the single calibration alignment `W()` exactly once when it is read; nothing else moves the camera (no TrackedPoseDriver, no XR Origin). The tracking test page shows the camera-head offset, which must stay ~0 cm on the device.
+* **Mounting offsets.** Calibration step 4 measures, per wrist, the wrist joint and palm position and the hand orientation in the tracker's own frame (averaged over ~1 s while both are seen). The avatar then places the wrist at `tracker + rot * offset` and rotates the hand by `trackerRot * mountRot` when the cameras lose the hand.
+* **Avatar sampling.** The recognizer runs at a fixed 50 Hz; the avatar samples a fresh pose every rendered frame (`ILiveBodyExtras.FillVisual`, read-only) for low latency.
+* **Never invented.** A joint the runtime did not report is not drawn and not used. Fingers are measured only when all 26 joints are present; otherwise the avatar's fingers ease to a neutral pose (0.3 s) and the finger gestures pause. Pointing selections are cancelled after 0.25 s without fingers. A lost wrist tracker removes that arm from recognition (no arm orders) and the HUD warns.
+
+### Avatar (`OfficerAvatar`)
+
+* First-person body: **Male_13** with its head drawn as a shadow only. `Start Plank decapitated.fbx` was inspected: its rig has only thumb and index finger chains (`HandThumb1-4`, `HandIndex1-4`), so it cannot show individual middle/ring/little fingers. It stays available (`RoadPoliceSceneBuilder.FirstPersonStartPlank`). Male_13 maps 30 finger bones (5 x 3 per hand, `CC_Base_{L,R}_{Thumb,Index,Mid,Ring,Pinky}{1-3}`).
+* Height: shoulders at the calibrated eye height minus 12.6 %. Crouching lowers the whole body instead of pushing the shoulders into the camera.
+* Arm length: upper arm and forearm bones scaled to the calibrated reach (0.85-1.2x) so the virtual hands meet the real ones.
+* Arm IK: two-bone, elbow hint down/back/out, turning out and back as the hand rises above the shoulder.
+* Wrist: the tracked hand frame (forward to the knuckles, up = back of the hand) from the optical joints, else from the tracker and its measured mount rotation; limited to 85° from the forearm; half the twist goes to the forearm bone (no candy-wrapper wrist).
+* Fingers: flexion per joint measured from joint positions only (independent of the runtime's joint-axis convention), in the plane of each finger so sideways spread is not read as bending; clamped to anatomical ranges (MCP 90°, PIP 105°, DIP 80°, thumb 50/60/80°, 10° hyperextension).
+* Smoothing: wrist 12 ms, fingers 40 ms, 120 ms crossfade when the wrist source switches between tracker and camera.
 
 ## Body recognition (two wrist trackers, no chest tracker, no controllers)
 
@@ -99,3 +126,20 @@ Car identities: Golf light grey, Van white, Land Cruiser dark grey, truck mid gr
 * Full city (desktop): 298 meshes, 2.18M vertices, 1.56M triangles; soft shadows; fog 60 to 165 m.
 * Textures capped at 1024 px, ASTC 6x6 on Android, mipmaps on. Traffic signals and long sliver triangles near the junction were removed during the bake.
 * **Frame rate on the Focus 3 is not measured** (no device here).
+
+## VIVE OpenXR configuration (Android, checked 2026-12-12)
+
+From `Logs/TrafficDemo/xr_config_android.txt` and the installed VIVE OpenXR 2.5.1 package source (HTC's developer pages could not be read by the build machine, so the package code itself was the reference):
+
+| Setting | State | Why |
+|---|---|---|
+| OpenXR loader, initialize on startup | on | |
+| VIVE XR Support (`VIVEFocus3Feature`) | on | Focus 3 runtime |
+| VIVE Focus 3 controller profile | on | an interaction profile must exist; no controller is used |
+| VIVE XR Interaction Group + VIVE XR Tracker (`ViveXRTracker`) | on | `XR_HTC_vive_xr_tracker_interaction`, Ultimate Trackers as `<ViveXRTracker>{Ultimate Tracker N}` |
+| VIVE XR Hand Tracking (`ViveHandTracking`, id `vive.openxr.feature.hand.tracking`) | on | `XR_EXT_hand_tracking`; registers the XR Hands subsystem `vive.openxr.feature.xrhandsubsystem` |
+| Unity's own Hand Tracking Subsystem (`UnityEngine.XR.Hands.OpenXR.HandTracking`) | off | two providers would compete for the same subsystem |
+| OpenXR validation | 0 issues | |
+| Player: IL2CPP, ARM64, min API 29, Linear colour | set | |
+
+Note: the project's **Active Input Handling** was changed to "Input System Package (New)" outside this work; desktop keys and mouse now go through `DeskInput`, which works with either setting.

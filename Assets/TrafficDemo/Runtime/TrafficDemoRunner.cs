@@ -66,6 +66,8 @@ namespace TrafficDemo
         public event System.Action<Order, bool> OrderProcessed;
         public event System.Action<string> Noted;
         double synthResetAt = -1; bool wasPaused;
+        public readonly List<string> RecentEvents = new List<string>(); public int EventCount { get; private set; }
+        void Remember(double t, string e) { EventCount++; RecentEvents.Add($"{t:0.0}s {e}"); if (RecentEvents.Count > 8) RecentEvents.RemoveAt(0); }
 
         void Awake()
         {
@@ -184,11 +186,12 @@ namespace TrafficDemo
             if (Paused)
             {
                 // menus: tracking state stays current for the hand ray and pinch; any gesture output is discarded, never an order
-                if (live) { Recognizer.Update(f, null, null, null); for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) Diag(t, "EVENT " + e); }
+                Recognizer.Update(f, null, null, null); // output discarded: nothing can order traffic from a menu
+                if (live) for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) { Remember(t, e); Diag(t, "EVENT " + e); }
                 wasPaused = true; return;
             }
             if (wasPaused) { wasPaused = false; if (live) Recognizer.ResetState(Recognizer.BodyYaw); } // a pose held in the menu must not fire on resume
-            if (live) for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) { log.Row(t, "xr_event", Recognizer, Control, "", "", e); Diag(t, "EVENT " + e); }
+            if (live) for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) { Remember(t, e); log.Row(t, "xr_event", Recognizer, Control, "", "", e); Diag(t, "EVENT " + e); }
             if (Scheduler != null) Scheduler.Tick(Sim, t, PickCar); else AutoSpawn(t);
             foreach (var (o, ok) in Pipeline.Step(dt, f, !(live && Live.CalibrationRunning)))
             {
@@ -211,44 +214,44 @@ namespace TrafficDemo
         // Editor keys only move the synthetic body; orders still come from the recognizer.
         void HandleKeys(bool live)
         {
-            if (Input.GetKeyDown(KeyCode.F1)) showHelp = !showHelp;
+            if (DeskInput.Down(KeyCode.F1)) showHelp = !showHelp;
             if (!gameKeysExternal)
             {
-                if (Input.GetKeyDown(KeyCode.R)) { ResetDemo(); note = "reset"; return; }
-                if (Input.GetKeyDown(KeyCode.M)) { scenario = scenario == Scenario.FullDemo ? Scenario.SingleCarMilestone : Scenario.FullDemo; ResetDemo(); return; }
+                if (DeskInput.Down(KeyCode.R)) { ResetDemo(); note = "reset"; return; }
+                if (DeskInput.Down(KeyCode.M)) { scenario = scenario == Scenario.FullDemo ? Scenario.SingleCarMilestone : Scenario.FullDemo; ResetDemo(); return; }
             }
-            if (Input.GetKeyDown(KeyCode.E)) { log.Flush(); note = "log flushed: " + log.Path; }
-            if (Input.GetKeyDown(KeyCode.C))
+            if (DeskInput.Down(KeyCode.E)) { log.Flush(); note = "log flushed: " + log.Path; }
+            if (DeskInput.Down(KeyCode.C))
             {
                 if (live) Live.BeginCalibration(Recognizer);
                 else { Recognizer.Cal.forwardYaw = 0; Recognizer.Cal.calibrated = true; Recognizer.ResetState(0); Synth.BodyYaw = 0; Synth.Neutral(); note = "rehearsal calibrated: facing north"; }
                 log.Row(Sim.Time, "calibration_start", Recognizer, Control, "", "", ActiveSource);
             }
             // View-only keys (no orders): camera and diagnostics, allowed in live mode too.
-            if (Input.GetKeyDown(KeyCode.V) && SpecView) { SpecView.Next(); note = "camera: " + SpecView.Name; }
-            if (Input.GetKeyDown(KeyCode.F2)) showDiag = !showDiag;
+            if (DeskInput.Down(KeyCode.V) && SpecView) { SpecView.Next(); note = "camera: " + SpecView.Name; }
+            if (DeskInput.Down(KeyCode.F2)) showDiag = !showDiag;
             if (live)
             {
-                if (Input.anyKeyDown && !Input.GetKeyDown(KeyCode.C) && !Input.GetKeyDown(KeyCode.F1) && !Input.GetKeyDown(KeyCode.E) && !Input.GetKeyDown(KeyCode.V) && !Input.GetKeyDown(KeyCode.F2)) note = "LIVE_XR active: rehearsal keys disabled (no keyboard substitution)";
+                if (DeskInput.AnyDown && !DeskInput.Down(KeyCode.C) && !DeskInput.Down(KeyCode.F1) && !DeskInput.Down(KeyCode.E) && !DeskInput.Down(KeyCode.V) && !DeskInput.Down(KeyCode.F2)) note = "LIVE_XR active: rehearsal keys disabled (no keyboard substitution)";
                 return;
             }
             var s = Synth;
-            if (Input.GetKeyDown(KeyCode.Alpha1)) { s.Neutral(); note = "neutral"; }
-            if (Input.GetKeyDown(KeyCode.Alpha2)) { s.Right = SynthArm.Up; note = "raise right arm"; }
-            if (Input.GetKeyDown(KeyCode.Alpha3)) { s.Left = s.Right = SynthArm.Side; note = "both arms horizontal"; }
-            if (Input.GetKeyDown(KeyCode.Alpha4)) { s.Left = SynthArm.Side; s.Right = SynthArm.Down; note = "left arm horizontal"; }
-            if (Input.GetKeyDown(KeyCode.Alpha5)) { s.Left = s.Right = SynthArm.Down; note = "lower arms"; }
-            if (Input.GetKeyDown(KeyCode.H)) { s.HeadYawOffset = s.HeadYawOffset == 0 ? 70 : 0; note = "head turn " + s.HeadYawOffset; }
-            if (Input.GetKeyDown(KeyCode.B)) { s.BodyYaw = Mathf.Repeat(s.BodyYaw + 90, 360); s.Left = s.Right = SynthArm.Down; note = "body quarter turn -> yaw " + s.BodyYaw; }
-            if (Input.GetKeyDown(KeyCode.S)) { s.Right = SynthArm.Scratch; note = "head scratch (should not trigger)"; }
-            if (Input.GetKeyDown(KeyCode.X)) { s.Right = SynthArm.Reach; note = "ordinary reach (should not trigger)"; }
-            if (Input.GetKeyDown(KeyCode.F)) { s.FingersLost = !s.FingersLost; note = "finger tracking " + (s.FingersLost ? "LOST" : "restored"); }
-            if (Input.GetKeyDown(KeyCode.T)) { s.TrackersLost = !s.TrackersLost; note = "hand trackers " + (s.TrackersLost ? "LOST" : "restored"); }
-            if (Input.GetKeyDown(KeyCode.P)) PointAtNext();
-            if (Input.GetKeyDown(KeyCode.N)) { if (Session != null && (Session.Scored || Session.Mode == GameMode.Tutorial)) note = "N (operator reset) is rehearsal-only: not available in scored or training modes"; else ReturnToNormal(); }
-            if (Input.GetKeyDown(KeyCode.W)) { s.Right = SynthArm.Whistle; synthResetAt = Sim.Time + 0.7; note = "whistle (hand to mouth)"; }
-            if (Input.GetKeyDown(KeyCode.G)) PalmAtNearest();
-            if (Input.GetKeyDown(KeyCode.K))
+            if (DeskInput.Down(KeyCode.Alpha1)) { s.Neutral(); note = "neutral"; }
+            if (DeskInput.Down(KeyCode.Alpha2)) { s.Right = SynthArm.Up; note = "raise right arm"; }
+            if (DeskInput.Down(KeyCode.Alpha3)) { s.Left = s.Right = SynthArm.Side; note = "both arms horizontal"; }
+            if (DeskInput.Down(KeyCode.Alpha4)) { s.Left = SynthArm.Side; s.Right = SynthArm.Down; note = "left arm horizontal"; }
+            if (DeskInput.Down(KeyCode.Alpha5)) { s.Left = s.Right = SynthArm.Down; note = "lower arms"; }
+            if (DeskInput.Down(KeyCode.H)) { s.HeadYawOffset = s.HeadYawOffset == 0 ? 70 : 0; note = "head turn " + s.HeadYawOffset; }
+            if (DeskInput.Down(KeyCode.B)) { s.BodyYaw = Mathf.Repeat(s.BodyYaw + 90, 360); s.Left = s.Right = SynthArm.Down; note = "body quarter turn -> yaw " + s.BodyYaw; }
+            if (DeskInput.Down(KeyCode.S)) { s.Right = SynthArm.Scratch; note = "head scratch (should not trigger)"; }
+            if (DeskInput.Down(KeyCode.X)) { s.Right = SynthArm.Reach; note = "ordinary reach (should not trigger)"; }
+            if (DeskInput.Down(KeyCode.F)) { s.FingersLost = !s.FingersLost; note = "finger tracking " + (s.FingersLost ? "LOST" : "restored"); }
+            if (DeskInput.Down(KeyCode.T)) { s.TrackersLost = !s.TrackersLost; note = "hand trackers " + (s.TrackersLost ? "LOST" : "restored"); }
+            if (DeskInput.Down(KeyCode.P)) PointAtNext();
+            if (DeskInput.Down(KeyCode.N)) { if (Session != null && (Session.Scored || Session.Mode == GameMode.Tutorial)) note = "N (operator reset) is rehearsal-only: not available in scored or training modes"; else ReturnToNormal(); }
+            if (DeskInput.Down(KeyCode.W)) { s.Right = SynthArm.Whistle; synthResetAt = Sim.Time + 0.7; note = "whistle (hand to mouth)"; }
+            if (DeskInput.Down(KeyCode.G)) PalmAtNearest();
+            if (DeskInput.Down(KeyCode.K))
             {
                 string id = Control.SelectedId;
                 Pipeline.Beckon(); beckonEndAt = Sim.Time + 1.3; note = "beckon" + (id == null ? " (no target selected)" : " " + id);
@@ -338,7 +341,7 @@ namespace TrafficDemo
             visor.localScale = new Vector3(0.8f, 0.35f, 0.4f); visor.localPosition = new Vector3(0, 0.05f, 0.4f); Destroy(visor.GetComponent<Collider>());
             visor.GetComponent<Renderer>().sharedMaterial = Mat(Color.black);
             armL = Line(avatar, new Color(0.3f, 0.6f, 1f), 0.07f); armR = Line(avatar, new Color(1f, 0.4f, 0.3f), 0.07f);
-            pointRay = Line(avatar, Color.yellow, 0.02f);
+            pointRay = Line(avatar, monochrome ? Color.white : Color.yellow, monochrome ? 0.006f : 0.02f);
             if (rigCamera) { hmdHud = Text(rigCamera.transform, new Vector3(0, -0.05f, 1.6f), 0.0055f, Color.white); hmdHud.anchor = TextAnchor.MiddleCenter; }
         }
 
@@ -472,7 +475,7 @@ namespace TrafficDemo
                 pointRay.enabled = pj.HasValue;
                 if (pj.HasValue) { pointRay.SetPosition(0, pj.Value.IndexTip); pointRay.SetPosition(1, pj.Value.IndexTip + (pj.Value.IndexTip - pj.Value.IndexProximal).normalized * 40f); }
             }
-            if (hmdHud) { hmdHud.gameObject.SetActive(rigCamera && rigCamera.enabled && (!monochrome || showDiag || Session == null)); hmdHud.text = HudText(false); }
+            if (hmdHud) { hmdHud.gameObject.SetActive(rigCamera && rigCamera.enabled && (!monochrome || showDiag)); hmdHud.text = HudText(false); } // game: world panels replace it, F2 shows it
         }
 
         // Grey-scale feedback: value, outline, icon and text distinguish every state.

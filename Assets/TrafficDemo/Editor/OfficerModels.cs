@@ -28,6 +28,80 @@ namespace TrafficDemo.EditorTools
             }
         }
 
+        public static void HandBonesBatch()
+        {
+            try
+            {
+                Configure();
+                var sb = new System.Text.StringBuilder();
+                foreach (var path in new[] { Male13, StartPlank })
+                {
+                    var go = AssetDatabase.LoadAssetAtPath<GameObject>(path); if (go == null) { sb.AppendLine(path + " MISSING"); continue; }
+                    sb.AppendLine("== " + path + "  transforms=" + go.GetComponentsInChildren<Transform>(true).Length);
+                    foreach (var t in go.GetComponentsInChildren<Transform>(true))
+                        if (t.name.EndsWith("_Hand") || t.name.EndsWith("LeftHand") || t.name.EndsWith("RightHand"))
+                            Dump(t, 0, sb);
+                }
+                Directory.CreateDirectory("Logs/TrafficDemo"); File.WriteAllText("Logs/TrafficDemo/officer_hand_bones.txt", sb.ToString());
+                EditorApplication.Exit(0);
+            }
+            catch (Exception e) { Debug.LogException(e); EditorApplication.Exit(1); }
+        }
+        static void Dump(Transform t, int depth, System.Text.StringBuilder sb)
+        {
+            sb.AppendLine(new string(' ', depth * 2) + t.name + $"  local={t.localPosition.x:0.000},{t.localPosition.y:0.000},{t.localPosition.z:0.000}");
+            foreach (Transform c in t) Dump(c, depth + 1, sb);
+        }
+
+        // Close-ups of the right hand driven by synthetic 26-joint hands through PoseFrom (same path as live data).
+        public static void HandPoseReportBatch()
+        {
+            try
+            {
+                Configure();
+                var prev = EditorSceneManager.NewPreviewScene();
+                var cam = new GameObject("cam").AddComponent<Camera>(); EditorSceneManager.MoveGameObjectToScene(cam.gameObject, prev);
+                cam.scene = prev; cam.clearFlags = CameraClearFlags.SolidColor; cam.backgroundColor = new Color(0.35f, 0.35f, 0.35f); cam.fieldOfView = 30f; cam.nearClipPlane = 0.01f;
+                var lg = new GameObject("l"); var l = lg.AddComponent<Light>(); l.type = LightType.Directional; lg.transform.rotation = Quaternion.Euler(40, 200, 0); EditorSceneManager.MoveGameObjectToScene(lg, prev);
+                float[] pinch = { 45f, 30f, 25f, 30f, 25f, 20f, 40f, 50f, 30f, 50f, 60f, 40f, 55f, 65f, 45f };
+                float[] fist = { 40f, 55f, 70f, 85f, 100f, 70f, 85f, 100f, 70f, 85f, 100f, 70f, 85f, 100f, 70f };
+                var states = new (string n, float[] d, bool palmFwd)[] { ("open", HandPoseMath.OpenDeg, false), ("fist", fist, false), ("point", HandPoseMath.PointDeg, false), ("pinch", pinch, false), ("palm_stop", HandPoseMath.OpenDeg, true) };
+                int W = 400, H = 400; var sheet = new Texture2D(W * states.Length, H * 2, TextureFormat.RGB24, false);
+                string[] models = { Male13, StartPlank };
+                for (int m = 0; m < 2; m++)
+                for (int i = 0; i < states.Length; i++)
+                {
+                    var asset = AssetDatabase.LoadAssetAtPath<GameObject>(models[m]); if (asset == null) continue;
+                    var go = (GameObject)PrefabUtility.InstantiatePrefab(asset, prev);
+                    go.transform.position = new Vector3(i * 5f, 0, m * 5f);
+                    var av = go.AddComponent<OfficerAvatar>(); av.rig = m == 0 ? OfficerAvatar.RigKind.CCBase : OfficerAvatar.RigKind.Mixamo; av.Bind();
+                    var synth = new SyntheticBody { Right = SynthArm.Reach };
+                    var g = new GestureRecognizer(); g.ResetState(0); synth.Cal = g.Cal;
+                    var f = synth.Frame(0.1);
+                    Vector3 off = new Vector3(i * 5f, 0, m * 5f);
+                    Vector3 sh = g.Shoulder(f, false), wrist = synth.HandPos(false, 0.1);
+                    Vector3 fwd = states[i].palmFwd ? Vector3.up : (wrist - sh).normalized;
+                    Vector3 palm = states[i].palmFwd ? Vector3.forward : Vector3.down;
+                    var hand = HandPoseMath.BuildHand(wrist, fwd, palm, false, states[i].d);
+                    f.RightJoints = hand; f.RightTracker = default; // optical hand only
+                    g.Update(f, null, null, null);
+                    var pose = OfficerAvatar.PoseFrom(f, g);
+                    pose.neck += off; pose.leftHand += off; pose.rightHand += off;
+                    av.Apply(pose, 0f);
+                    var hb = av.HandBone(false).position;
+                    cam.transform.position = hb + new Vector3(0.25f, 0.18f, 0.32f); cam.transform.LookAt(hb + fwd * 0.06f);
+                    var rt = new RenderTexture(W, H, 24); cam.targetTexture = rt; cam.Render(); RenderTexture.active = rt;
+                    sheet.ReadPixels(new Rect(0, 0, W, H), i * W, (1 - m) * H); RenderTexture.active = null; cam.targetTexture = null;
+                    go.SetActive(false);
+                }
+                sheet.Apply(); Directory.CreateDirectory("Logs/TrafficDemo/photos");
+                File.WriteAllBytes("Logs/TrafficDemo/photos/hand_poses.png", sheet.EncodeToPNG());
+                EditorSceneManager.ClosePreviewScene(prev);
+                EditorApplication.Exit(0);
+            }
+            catch (Exception e) { Debug.LogException(e); EditorApplication.Exit(1); }
+        }
+
         public static void PoseReportBatch()
         {
             try { Configure(); PoseReport(); EditorApplication.Exit(0); } catch (Exception e) { Debug.LogException(e); EditorApplication.Exit(1); }
@@ -55,7 +129,7 @@ namespace TrafficDemo.EditorTools
                     var pose = OfficerAvatar.PoseFrom(f, g);
                     var off = new Vector3(c * 1.6f + row * 20f, 0, 0);
                     pose.neck += off; pose.leftHand += off; pose.rightHand += off;
-                    av.Apply(pose);
+                    av.Apply(pose, 0f);
                 }
             }
             Directory.CreateDirectory("Logs/TrafficDemo/photos");

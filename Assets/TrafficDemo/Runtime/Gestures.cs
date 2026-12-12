@@ -11,12 +11,41 @@ namespace TrafficDemo
         public static TrackedPose At(Vector3 p, Quaternion r, float age = 0f) => new TrackedPose { Valid = true, Position = p, Rotation = r, Age = age };
     }
 
+    // The 26 XR Hands joints, in XRHandJointID order (XRHandJointID.ToIndex()).
+    public static class HandJoint
+    {
+        public const int Wrist = 0, Palm = 1, ThumbMetacarpal = 2, ThumbProximal = 3, ThumbDistal = 4, ThumbTip = 5,
+            IndexMetacarpal = 6, IndexProximal = 7, IndexIntermediate = 8, IndexDistal = 9, IndexTip = 10,
+            MiddleMetacarpal = 11, MiddleProximal = 12, MiddleIntermediate = 13, MiddleDistal = 14, MiddleTip = 15,
+            RingMetacarpal = 16, RingProximal = 17, RingIntermediate = 18, RingDistal = 19, RingTip = 20,
+            LittleMetacarpal = 21, LittleProximal = 22, LittleIntermediate = 23, LittleDistal = 24, LittleTip = 25, Count = 26;
+    }
+
     // Finger joints in the same XR-origin space as the trackers.
     public struct HandJoints
     {
         public bool Valid; public float Age;
         public Vector3 Wrist, Palm, IndexProximal, IndexTip, MiddleProximal, MiddleTip, RingProximal, RingTip, LittleProximal, LittleTip;
         public Vector3 ThumbTip; public bool HasThumb; // menu pinch only
+        // All 26 joints when the source provides them (live XR Hands, synthetic rehearsal hand); null otherwise.
+        // A joint whose bit is clear in ValidMask was not reported by the runtime this frame: its value is meaningless.
+        public Vector3[] P; public Quaternion[] R; public int ValidMask; public int ValidCount;
+        public bool Has(int joint) => P != null && (ValidMask & (1 << joint)) != 0;
+        public bool Full => P != null && ValidCount == HandJoint.Count;
+
+        // Named fields from the joint arrays; Valid needs the ten joints the recognizer uses.
+        public void FillNamedFromArrays()
+        {
+            if (P == null) { Valid = false; return; }
+            int[] need = { HandJoint.Wrist, HandJoint.Palm, HandJoint.IndexProximal, HandJoint.IndexTip, HandJoint.MiddleProximal, HandJoint.MiddleTip,
+                           HandJoint.RingProximal, HandJoint.RingTip, HandJoint.LittleProximal, HandJoint.LittleTip };
+            bool ok = true; foreach (int n in need) ok &= Has(n);
+            Wrist = P[HandJoint.Wrist]; Palm = P[HandJoint.Palm]; IndexProximal = P[HandJoint.IndexProximal]; IndexTip = P[HandJoint.IndexTip];
+            MiddleProximal = P[HandJoint.MiddleProximal]; MiddleTip = P[HandJoint.MiddleTip]; RingProximal = P[HandJoint.RingProximal]; RingTip = P[HandJoint.RingTip];
+            LittleProximal = P[HandJoint.LittleProximal]; LittleTip = P[HandJoint.LittleTip];
+            HasThumb = Has(HandJoint.ThumbTip); ThumbTip = P[HandJoint.ThumbTip];
+            Valid = ok;
+        }
     }
 
     public sealed class BodyFrame
@@ -39,6 +68,12 @@ namespace TrafficDemo
         public float chestYawOffset = 0f;       // chest tracker yaw minus body yaw
         public float mouthDrop = 0.09f, mouthForward = 0.09f; // mouth anchor from the head pose (whistle)
         public bool calibrated;
+        // Live calibration results (LiveCalibration). Zero / identity = not measured yet.
+        public float eyeHeight;                 // headset height standing straight (m)
+        public Vector3 leftTrackerToWrist = new Vector3(0, -0.03f, 0), rightTrackerToWrist = new Vector3(0, -0.03f, 0); // tracker frame -> wrist joint (measured in calibration step 4)
+        public Quaternion leftTrackerToHandRot = Quaternion.identity, rightTrackerToHandRot = Quaternion.identity; // tracker frame -> hand frame
+        public bool trackerHandRotMeasuredL, trackerHandRotMeasuredR;
+        public bool trackersIdentified, fingersVerifiedL, fingersVerifiedR;
     }
 
     [Serializable]
@@ -105,6 +140,19 @@ namespace TrafficDemo
         {
             var t = left ? f.LeftTracker : f.RightTracker;
             return t.Position + t.Rotation * (left ? Cal.leftTrackerToHand : Cal.rightTrackerToHand);
+        }
+        // Wrist joint position and hand orientation from the wrist tracker and its calibrated mounting offsets (avatar IK).
+        public Vector3 TrackerWrist(BodyFrame f, bool left)
+        {
+            var t = left ? f.LeftTracker : f.RightTracker;
+            return t.Position + t.Rotation * (left ? Cal.leftTrackerToWrist : Cal.rightTrackerToWrist);
+        }
+        public bool TrackerHandRotation(BodyFrame f, bool left, out Quaternion rot)
+        {
+            var t = left ? f.LeftTracker : f.RightTracker;
+            bool measured = left ? Cal.trackerHandRotMeasuredL : Cal.trackerHandRotMeasuredR;
+            rot = t.Rotation * (left ? Cal.leftTrackerToHandRot : Cal.rightTrackerToHandRot);
+            return t.Valid && measured;
         }
 
         // targetQuery: (origin, dir) -> vehicle ids hit (sorted). travelDir: id -> travel direction of that car or null.

@@ -11,6 +11,8 @@
 
 Builds: desktop game `Builds/Desktop/TrafficControlVR.exe` (full city); Focus 3 `Builds/Focus3/TrafficControlVR_Focus3.apk` (light city). Neither has run on a headset yet.
 
+**Headset in one click:** connect the Focus 3 by USB and double-click `Tools\Deploy-Focus3.cmd` (checks the device, installs, launches, saves logs to `Logs\Headset\`). `Tools\Pull-Focus3-Logs.cmd` fetches logs later. In the headset: a guided 8-step calibration, then menus by hand ray + pinch; your officer body, arms, hands and fingers follow the two wrist trackers and the headset's hand tracking.
+
 The rest of this README documents the original rehearsal scene (`TrafficDemo.unity`), which is kept unchanged and still tested.
 
 ---

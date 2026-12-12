@@ -25,7 +25,7 @@ namespace TrafficDemo.XR
     //  * PC streaming (XR_HTCX_vive_tracker_interaction): <XRViveTracker>{role}/devicePosition etc.
     //  * Fingers: XR Hands subsystem (VIVE XR Hand Tracking provider id vive.openxr.feature.xrhandsubsystem).
     // Hand roles come from calibration (move one hand at a time), never from slot order. Buttons never gate readiness.
-    public sealed class LiveXRInputSource : MonoBehaviour, IBodyInputSource
+    public sealed class LiveXRInputSource : MonoBehaviour, IBodyInputSource, ILiveBodyExtras
     {
         public Camera rigCamera;
         public float trackerStaleSeconds = 0.25f;
@@ -34,8 +34,10 @@ namespace TrafficDemo.XR
 
         public string SourceName => "LIVE_XR";
         public bool IsAvailable => XRSettings.isDeviceActive;
-        public bool CalibrationRunning => calStep >= 0;
-        public string CalibrationPrompt { get; private set; } = "";
+        public bool CalibrationRunning => calib.Running;
+        public string CalibrationPrompt => Loc.T(calib.PromptKey);
+        public LiveCalibration Calibrator => calib;
+        public TrackingStatus Status => status;
         public string StatusText { get; private set; } = "";
         public readonly Queue<string> DropoutEvents = new Queue<string>();
         public string DequeueEvent() => DropoutEvents.Count > 0 ? DropoutEvents.Dequeue() : null;
@@ -54,13 +56,13 @@ namespace TrafficDemo.XR
         Quaternion align = Quaternion.identity; Vector3 alignPos;   // tracking space -> world (officer at junction centre facing north)
         XRHandSubsystem hands; double leftJointsAt = -1, rightJointsAt = -1;
         bool leftJointsWas, rightJointsWas; int leftJointDrops, rightJointDrops; int leftJointsValidCount, rightJointsValidCount;
+        readonly LiveCalibration calib = new LiveCalibration(); TrackingStatus status;
+        readonly List<TrackerSample> samples = new List<TrackerSample>();
         readonly List<XRHandSubsystem> tmp = new List<XRHandSubsystem>();
         readonly List<XRDev> xrTmp = new List<XRDev>();
         bool autoCalStarted; string staticInfo;
 
-        // calibration
-        int calStep = -1; double calStepStart; GestureRecognizer calRec;
-        readonly List<float> reachSamples = new List<float>();
+        GestureRecognizer calRec;
 
         void OnEnable()
         {
@@ -186,48 +188,69 @@ namespace TrafficDemo.XR
 
         TrackedPose Pose(string key) => key != null && cands.TryGetValue(key, out var c) && c.Valid ? TrackedPose.At(c.Pos, c.Rot, c.Age) : default;
 
+        // All 26 XR Hands joints with their own validity. Joint poses come from the runtime in the same app space as the head
+        // and the trackers (VIVE provider: xrLocateHandJointsEXT in the current app space), so the one alignment W() is applied
+        // exactly once here. Nothing is filled in for a joint the runtime did not report.
         HandJoints Joints(XRHand h, double at, out int validCount)
         {
             var j = new HandJoints(); validCount = 0;
             if (hands == null || !h.isTracked || at < 0) return j;
             j.Age = (float)(Time.realtimeSinceStartupAsDouble - at);
-            int ok = 0;
-            Vector3 P(XRHandJointID id)
+            j.P = new Vector3[HandJoint.Count]; j.R = new Quaternion[HandJoint.Count];
+            for (int i = 0; i < HandJoint.Count; i++)
             {
-                var jt = h.GetJoint(id);
-                if ((jt.trackingState & XRHandJointTrackingState.Pose) == 0 || !jt.TryGetPose(out var pose)) return default;
-                ok++; return W(pose.position);
+                var jt = h.GetJoint(XRHandJointIDUtility.FromIndex(i));
+                if ((jt.trackingState & XRHandJointTrackingState.Pose) == 0 || !jt.TryGetPose(out var pose)) continue;
+                j.P[i] = W(pose.position); j.R[i] = W(pose.rotation); j.ValidMask |= 1 << i; j.ValidCount++;
             }
-            j.Wrist = P(XRHandJointID.Wrist); j.Palm = P(XRHandJointID.Palm);
-            j.IndexProximal = P(XRHandJointID.IndexProximal); j.IndexTip = P(XRHandJointID.IndexTip);
-            j.MiddleProximal = P(XRHandJointID.MiddleProximal); j.MiddleTip = P(XRHandJointID.MiddleTip);
-            j.RingProximal = P(XRHandJointID.RingProximal); j.RingTip = P(XRHandJointID.RingTip);
-            j.LittleProximal = P(XRHandJointID.LittleProximal); j.LittleTip = P(XRHandJointID.LittleTip);
-            validCount = ok;
-            j.Valid = ok == 10; // all ten required joints, this frame
-            int before = ok; j.ThumbTip = P(XRHandJointID.ThumbTip); j.HasThumb = ok > before; // optional: menu pinch only
+            validCount = j.ValidCount;
+            j.FillNamedFromArrays(); // Valid = the ten joints the recognizer needs, this frame
             return j;
         }
 
         public bool Fill(BodyFrame f, Calibration cal)
         {
-            if (!autoCalStarted && calStep < 0) { autoCalStarted = true; BeginCalibration(null); }
+            if (!autoCalStarted && !calib.Running) { autoCalStarted = true; BeginCalibration(null); }
             EnsureHands(); PollCandidates();
+            Sample(f);
+            if (hands != null)
+            {
+                bool lv = f.LeftJoints.Valid && f.LeftJoints.Age < 0.2f, rv = f.RightJoints.Valid && f.RightJoints.Age < 0.2f;
+                if (leftJointsWas && !lv) { leftJointDrops++; DropoutEvents.Enqueue($"finger_dropout LEFT joints={leftJointsValidCount}/26"); }
+                if (rightJointsWas && !rv) { rightJointDrops++; DropoutEvents.Enqueue($"finger_dropout RIGHT joints={rightJointsValidCount}/26"); }
+                if (!leftJointsWas && lv && leftJointDrops > 0) DropoutEvents.Enqueue("finger_recovered LEFT");
+                if (!rightJointsWas && rv && rightJointDrops > 0) DropoutEvents.Enqueue("finger_recovered RIGHT");
+                leftJointsWas = lv; rightJointsWas = rv;
+            }
+            if (calib.Running) StepCalibration(f, cal);
+            UpdateStatus(f);
+            return f.Head.Valid;
+        }
+
+        void Sample(BodyFrame f)
+        {
             if (Head(out var hp, out var hr)) f.Head = TrackedPose.At(W(hp), W(hr), -1f);
             f.LeftTracker = Pose(leftKey); f.RightTracker = Pose(rightKey); f.Chest = Pose(chestKey);
             if (hands != null)
             {
                 f.LeftJoints = Joints(hands.leftHand, leftJointsAt, out leftJointsValidCount);
                 f.RightJoints = Joints(hands.rightHand, rightJointsAt, out rightJointsValidCount);
-                bool lv = f.LeftJoints.Valid && f.LeftJoints.Age < 0.2f, rv = f.RightJoints.Valid && f.RightJoints.Age < 0.2f;
-                if (leftJointsWas && !lv) { leftJointDrops++; DropoutEvents.Enqueue($"finger_dropout LEFT joints={leftJointsValidCount}/10"); }
-                if (rightJointsWas && !rv) { rightJointDrops++; DropoutEvents.Enqueue($"finger_dropout RIGHT joints={rightJointsValidCount}/10"); }
-                leftJointsWas = lv; rightJointsWas = rv;
             }
-            if (calStep >= 0) StepCalibration(f, cal);
-            UpdateStatus(f);
+        }
+
+        // Fresh poses for this rendered frame (avatar, skeleton overlay, hand ray). No calibration, no events, no state changes
+        // other than reading the devices.
+        public bool FillVisual(BodyFrame f)
+        {
+            if (!IsAvailable) return false;
+            EnsureHands();
+            double now = InputState.currentTime;
+            foreach (var c in cands.Values) if (c.Is != null) ReadDevice(c, now);
+            f.Source = "LIVE_XR"; Sample(f);
             return f.Head.Valid;
         }
+
+        public void SkipCalibrationStep() { calib.Skip(Time.realtimeSinceStartupAsDouble); FlushCalibrationEvents(); }
 
         void DriveCamera()
         {
@@ -238,61 +261,30 @@ namespace TrafficDemo.XR
 
         public void BeginCalibration(GestureRecognizer rec)
         {
-            calRec = rec ?? calRec; calStep = 0; calStepStart = Time.realtimeSinceStartupAsDouble;
-            align = Quaternion.identity; alignPos = Vector3.zero; leftKey = rightKey = chestKey = null; reachSamples.Clear();
-            DropoutEvents.Enqueue("calibration_start");
+            calRec = rec ?? calRec;
+            align = Quaternion.identity; alignPos = Vector3.zero; leftKey = rightKey = chestKey = null;
+            if (calRec != null) calRec.Cal.calibrated = false;
+            calib.Begin(Time.realtimeSinceStartupAsDouble); FlushCalibrationEvents();
         }
 
-        static readonly string[] prompts = {
-            "Stand at the centre, face the NORTH road, arms relaxed at your sides. Hold still.",
-            "Move only your LEFT hand (wave it).",
-            "Move only your RIGHT hand (wave it).",
-            "Stretch BOTH arms out sideways at shoulder height and hold.",
-            "Hold both hands in front of you, fingers spread, where you can see them.",
-        };
-        const double StepSeconds = 3.0;
+        void FlushCalibrationEvents() { foreach (var e in calib.Events) DropoutEvents.Enqueue(e); calib.Events.Clear(); }
 
         void StepCalibration(BodyFrame f, Calibration cal)
         {
-            double el = Time.realtimeSinceStartupAsDouble - calStepStart;
-            CalibrationPrompt = $"CALIBRATION {calStep + 1}/{prompts.Length}: {prompts[calStep]} ({StepSeconds - el:0.0}s)";
-            if (calStep == 3 && el > 1.5 && f.LeftTracker.Valid && f.RightTracker.Valid && calRec != null)
-                reachSamples.Add(((calRec.Hand(f, true) - calRec.Shoulder(f, true)).magnitude + (calRec.Hand(f, false) - calRec.Shoulder(f, false)).magnitude) * 0.5f);
-            if (el < StepSeconds) return;
-            switch (calStep)
+            samples.Clear();
+            foreach (var c in cands.Values) samples.Add(new TrackerSample { Key = c.Key, Name = c.Name, Valid = c.Valid, Pos = c.Pos, Rot = c.Rot });
+            calib.Tick(Time.realtimeSinceStartupAsDouble, f.Head, samples, f.LeftJoints, f.RightJoints, cal);
+            if (calib.LeftKey != null) leftKey = calib.LeftKey;
+            if (calib.RightKey != null) rightKey = calib.RightKey;
+            if (!calib.Running)
             {
-                case 0:
-                    if (!Head(out var hp, out var hr)) { calStepStart = Time.realtimeSinceStartupAsDouble; return; } // wait for head
-                    float yaw = Compass.YawOf(GestureRecognizer.Flat(hr * Vector3.forward));
-                    align = Quaternion.Euler(0, -yaw, 0);
-                    alignPos = -(align * new Vector3(hp.x, 0, hp.z));      // officer stands at the junction centre
-                    cal.shoulderDrop = 0.14f * Mathf.Max(1.2f, hp.y);
-                    cal.forwardYaw = 0;
-                    break;
-                case 1: leftKey = MostMoved(null); DropoutEvents.Enqueue("role LEFT=" + Describe(leftKey)); break;
-                case 2: rightKey = MostMoved(leftKey); DropoutEvents.Enqueue("role RIGHT=" + Describe(rightKey)); break;
-                case 3:
-                    if (reachSamples.Count > 10) cal.armReach = Mathf.Clamp(reachSamples.OrderBy(x => x).ElementAt(reachSamples.Count / 2), 0.45f, 0.85f);
-                    chestKey = cands.Values.Where(c => c.Valid && c.Key != leftKey && c.Key != rightKey && c.Path < 0.15f).Select(c => c.Key).FirstOrDefault();
-                    if (chestKey != null) { cal.chestYawOffset = Compass.YawOf(GestureRecognizer.Flat(cands[chestKey].Rot * Vector3.forward)); DropoutEvents.Enqueue("role CHEST=" + Describe(chestKey)); }
-                    break;
-                case 4:
-                    // tracker-to-hand offset from the optical palm joint, only if both are seen together
-                    if (f.LeftJoints.Valid && f.LeftTracker.Valid) cal.leftTrackerToHand = ClampOffset(Quaternion.Inverse(f.LeftTracker.Rotation) * (f.LeftJoints.Palm - f.LeftTracker.Position), cal.leftTrackerToHand);
-                    if (f.RightJoints.Valid && f.RightTracker.Valid) cal.rightTrackerToHand = ClampOffset(Quaternion.Inverse(f.RightTracker.Rotation) * (f.RightJoints.Palm - f.RightTracker.Position), cal.rightTrackerToHand);
-                    cal.calibrated = leftKey != null && rightKey != null && leftKey != rightKey;
-                    calRec?.ResetState(0);
-                    CalibrationPrompt = cal.calibrated ? "Calibration done." : "Calibration incomplete: hand trackers not identified. Bare-hand pointing still works. Press C or restart to retry.";
-                    DropoutEvents.Enqueue("calibration_end calibrated=" + cal.calibrated + $" reach={cal.armReach:0.00}");
-                    calStep = -1; return;
+                if (calib.AlignReady) { align = Quaternion.Euler(0, calib.AlignYaw, 0); alignPos = calib.AlignPos; }
+                calRec?.ResetState(0);
             }
-            foreach (var c in cands.Values) c.Path = 0;
-            calStep++; calStepStart = Time.realtimeSinceStartupAsDouble;
+            FlushCalibrationEvents();
         }
 
         string Describe(string key) => key != null && cands.TryGetValue(key, out var c) ? c.Name : "none (no device moved > 0.3 m)";
-        static Vector3 ClampOffset(Vector3 o, Vector3 fallback) => o.magnitude < 0.12f ? o : fallback;
-        string MostMoved(string exclude) => cands.Values.Where(c => c.Key != exclude && c.Path > 0.3f).OrderByDescending(c => c.Path).Select(c => c.Key).FirstOrDefault();
 
         string StaticInfo()
         {
@@ -307,6 +299,20 @@ namespace TrafficDemo.XR
 
         void UpdateStatus(BodyFrame f)
         {
+            Candidate L = leftKey != null && cands.TryGetValue(leftKey, out var cl) ? cl : null, Rr = rightKey != null && cands.TryGetValue(rightKey, out var cr) ? cr : null;
+            status = new TrackingStatus
+            {
+                HeadsetConnected = InputDevices.GetDeviceAtXRNode(XRNode.Head).isValid, HeadTracked = f.Head.Valid,
+                LeftTrackerConnected = L != null, RightTrackerConnected = Rr != null, LeftTrackerTracked = L != null && L.Valid, RightTrackerTracked = Rr != null && Rr.Valid,
+                LeftTrackerAgeMs = L != null ? L.Age * 1000f : -1, RightTrackerAgeMs = Rr != null ? Rr.Age * 1000f : -1,
+                LeftTrackerDrops = L?.Dropouts ?? 0, RightTrackerDrops = Rr?.Dropouts ?? 0, TrackersSeen = cands.Values.Count(c => c.Valid),
+                HandSubsystemRunning = hands != null && hands.running, LeftHandTracked = hands != null && hands.leftHand.isTracked, RightHandTracked = hands != null && hands.rightHand.isTracked,
+                LeftJointsValid = leftJointsValidCount, RightJointsValid = rightJointsValidCount,
+                LeftHandAgeMs = f.LeftJoints.P != null ? f.LeftJoints.Age * 1000f : -1, RightHandAgeMs = f.RightJoints.P != null ? f.RightJoints.Age * 1000f : -1,
+                LeftHandDrops = leftJointDrops, RightHandDrops = rightJointDrops,
+                CameraHeadOffsetM = rigCamera && f.Head.Valid ? (rigCamera.transform.position - f.Head.Position).magnitude : -1,
+                Runtime = StaticInfo(),
+            };
             if (Time.frameCount % 10 != 0 && StatusText.Length > 0) return; // ~7 Hz is enough to read
             var sb = new StringBuilder();
             sb.AppendLine(StaticInfo());
@@ -318,7 +324,7 @@ namespace TrafficDemo.XR
             string hs = hands == null ? "NONE (no running XRHandSubsystem)" : $"{hands.subsystemDescriptor.id} running:{hands.running}";
             sb.AppendLine($"Hands: {hs}");
             if (hands != null)
-                sb.AppendLine($"  L tracked:{(hands.leftHand.isTracked ? 1 : 0)} joints {leftJointsValidCount}/10 drops:{leftJointDrops}   R tracked:{(hands.rightHand.isTracked ? 1 : 0)} joints {rightJointsValidCount}/10 drops:{rightJointDrops}");
+                sb.AppendLine($"  L tracked:{(hands.leftHand.isTracked ? 1 : 0)} joints {leftJointsValidCount}/26 drops:{leftJointDrops}   R tracked:{(hands.rightHand.isTracked ? 1 : 0)} joints {rightJointsValidCount}/26 drops:{rightJointDrops}");
             StatusText = sb.ToString().TrimEnd();
         }
     }

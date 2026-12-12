@@ -19,13 +19,34 @@ namespace TrafficDemo
         string DequeueEvent();          // diagnostics events (dropouts, roles, calibration); null when empty
     }
 
+    // Optional extras of a live source: structured diagnostics, guided calibration control, and a fresh pose sample every
+    // rendered frame for the avatar (the recognizer keeps its fixed 50 Hz step). FillVisual has no side effects.
+    public interface ILiveBodyExtras
+    {
+        TrackingStatus Status { get; }
+        LiveCalibration Calibrator { get; }
+        bool FillVisual(BodyFrame frame);
+        void SkipCalibrationStep();
+    }
+
+    public struct TrackingStatus
+    {
+        public bool HeadsetConnected, HeadTracked;
+        public bool LeftTrackerConnected, RightTrackerConnected, LeftTrackerTracked, RightTrackerTracked;
+        public float LeftTrackerAgeMs, RightTrackerAgeMs; public int LeftTrackerDrops, RightTrackerDrops, TrackersSeen;
+        public bool HandSubsystemRunning, LeftHandTracked, RightHandTracked;
+        public int LeftJointsValid, RightJointsValid; public float LeftHandAgeMs, RightHandAgeMs; public int LeftHandDrops, RightHandDrops;
+        public float CameraHeadOffsetM;   // rig camera vs head pose: must stay ~0 (a pose applied twice would show here)
+        public string Runtime;            // loader, runtime, extensions
+    }
+
     public enum SynthArm { Down, Up, Side, Reach, Point, Beckon, Scratch, Whistle, Palm }
 
     // Synthetic skeleton driven by editor keys. It produces the same BodyFrame a headset would,
     // so keys exercise the real recognizer and traffic logic. Labelled EDITOR_REHEARSAL everywhere.
     public sealed class SyntheticBody
     {
-        public float BodyYaw, HeadYawOffset;
+        public float BodyYaw, HeadYawOffset, HeadPitch; // HeadPitch: looking down (+) for first-person views
         public SynthArm Left = SynthArm.Down, Right = SynthArm.Down;
         public Vector3 PointTarget = new Vector3(0, 1, 20);
         public Vector3 BeckonTravel = Vector3.back; public double BeckonStart;
@@ -44,7 +65,7 @@ namespace TrafficDemo
         {
             var f = new BodyFrame { Time = t, Source = "EDITOR_REHEARSAL" };
             Vector3 J(int k) => new Vector3(Mathf.Sin((float)t * 13f + k), Mathf.Sin((float)t * 17f + 2 * k), Mathf.Sin((float)t * 11f + 3 * k)) * 0.0004f;
-            Quaternion headRot = Quaternion.Euler(0, BodyYaw + HeadYawOffset, 0);
+            Quaternion headRot = Quaternion.Euler(HeadPitch, BodyYaw + HeadYawOffset, 0);
             f.Head = TrackedPose.At(HeadPos + J(1), headRot);
             Vector3 l = HandPos(true, t), r = HandPos(false, t);
             if (!TrackersLost)
@@ -110,7 +131,7 @@ namespace TrafficDemo
             Vector3 P(float spread) => wrist + d * 0.09f + lat * spread;
             bool pinch = left ? PinchLeft : PinchRight;
             Vector3 idxTip = P(0.03f) + d * idx + jit;
-            return new HandJoints
+            var named = new HandJoints
             {
                 Valid = true, Wrist = wrist, Palm = wrist + d * 0.05f + jit, HasThumb = true,
                 ThumbTip = pinch ? idxTip + lat * 0.008f : wrist + d * 0.06f + lat * 0.07f,
@@ -119,7 +140,15 @@ namespace TrafficDemo
                 RingProximal = P(-0.01f), RingTip = P(-0.01f) + d * oth,
                 LittleProximal = P(-0.03f), LittleTip = P(-0.03f) + d * oth,
             };
+            // All 26 joints for the avatar's fingers (rehearsal only). The ten named joints above stay as the recognizer was tuned.
+            float[] pose = pinch ? PinchDeg : arm == SynthArm.Point ? HandPoseMath.PointDeg : open ? HandPoseMath.OpenDeg : HandPoseMath.RelaxedDeg;
+            Vector3 palmN = arm == SynthArm.Palm ? GestureRecognizer.Flat(PalmTarget - wrist).normalized : Vector3.down - Vector3.Dot(Vector3.down, d) * d;
+            if (palmN.sqrMagnitude < 1e-4f) palmN = BodyRot * Vector3.forward;
+            var full = HandPoseMath.BuildHand(wrist, d, palmN, left, pose);
+            named.P = full.P; named.R = full.R; named.ValidMask = full.ValidMask; named.ValidCount = full.ValidCount;
+            return named;
         }
+        static readonly float[] PinchDeg = { 45f, 30f, 25f, 30f, 25f, 20f, 40f, 50f, 30f, 50f, 60f, 40f, 55f, 65f, 45f };
     }
 
     // CSV session log. Editor rehearsal and physical trials go to differently named files.

@@ -14,7 +14,10 @@
 | Stop one approaching car | open palm toward it, arm extended, fingers up |
 | Wake distracted drivers | hand to mouth (whistle) |
 | Pause | the Pause button on the HUD, low on your left |
-| Recalibrate | the calibration runs at start; `C` on the PC keyboard restarts it |
+| Recalibrate | the calibration runs at start; **Recalibrate** in the main menu, the pause menu or the tracking test page restarts it |
+| Tracking test | main menu > **Tracking test**: live status, **Hand skeleton** on/off |
+
+The ray comes only from a raised hand in front of you, and it holds still while you pinch, so the click lands where you aimed. No keyboard or mouse is needed in the headset.
 
 Turning only your head (up to 65 degrees) never changes the orders.
 
@@ -50,6 +53,7 @@ Rehearsal keys move a synthetic officer. Orders still come from the gesture reco
 | E | flush the log |
 | F1 | help panel |
 | F2 | diagnostics |
+| F3 | hand skeleton overlay |
 
 ## Test plan on the desktop
 

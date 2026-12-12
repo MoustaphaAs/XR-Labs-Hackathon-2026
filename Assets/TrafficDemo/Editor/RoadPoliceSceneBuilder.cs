@@ -19,6 +19,8 @@ namespace TrafficDemo.EditorTools
         const string MonoDir = Root + "/Materials/Mono";
         const string Male13 = Root + "/Models/Officer/Male_13.fbx", StartPlank = Root + "/Models/Officer/StartPlank.fbx";
         const int LayerFP = 8, LayerTP = 9;
+        public static bool FirstPersonStartPlank = false;
+        static readonly string[] HeadParts = { "CC_Base_Body.001", "CC_Base_Eye", "CC_Base_Teeth", "CC_Base_Tongue", "Classic_short", "Kevin_Brow" };
 
         [MenuItem("XR Labs/Road Police/Build Game Scenes")]
         public static void BuildBoth()
@@ -99,7 +101,11 @@ namespace TrafficDemo.EditorTools
 
             // ---- officer bodies: Male_13 for the spectator, headless Start Plank for the wearer, translucent Male_13 ghost for lessons ----
             var tp = Avatar(Male13, "Officer (spectator view)", OfficerAvatar.RigKind.CCBase, false, LayerTP, null);
-            var fp = Avatar(StartPlank, "Officer (first person)", OfficerAvatar.RigKind.Mixamo, true, LayerFP, null);
+            // Start Plank's rig has only thumb and index finger bones, so it cannot show individual fingers: the wearer's
+            // body is Male_13 (five fingers x three bones) with its head drawn as a shadow only. Set the flag to use Start Plank.
+            var fp = FirstPersonStartPlank
+                ? Avatar(StartPlank, "Officer (first person)", OfficerAvatar.RigKind.Mixamo, true, LayerFP, null)
+                : Avatar(Male13, "Officer (first person)", OfficerAvatar.RigKind.CCBase, true, LayerFP, null);
             var ghostMat = AssetAt(MonoDir + "/Ghost.mat", () => new Material(Shader.Find("TrafficDemo/MonoGhost")));
             var ghost = Avatar(Male13, "Tutorial ghost", OfficerAvatar.RigKind.CCBase, false, 0, ghostMat);
 
@@ -137,6 +143,7 @@ namespace TrafficDemo.EditorTools
                 if (r.name.Contains("EyeOcclusion") || r.name.Contains("TearLine")) { r.enabled = false; continue; }
                 r.sharedMaterials = r.sharedMaterials.Select(m => overrideMat ? overrideMat : Mono("Officer_" + Category(m ? m.name : ""), Value(Category(m ? m.name : ""), firstPerson))).ToArray();
                 r.shadowCastingMode = overrideMat ? UnityEngine.Rendering.ShadowCastingMode.Off : UnityEngine.Rendering.ShadowCastingMode.On;
+                if (firstPerson && Array.IndexOf(HeadParts, r.name) >= 0) r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.ShadowsOnly; // no head inside the camera
                 if (r is SkinnedMeshRenderer s) s.updateWhenOffscreen = true; // IK moves the hands far outside the bind-pose bounds
             }
             var av = go.AddComponent<OfficerAvatar>(); av.rig = rig; av.firstPerson = firstPerson;

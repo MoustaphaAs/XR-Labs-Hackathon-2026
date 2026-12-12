@@ -31,6 +31,11 @@ namespace TrafficDemo
 
         const int LayerFP = 8, LayerTP = 9;
         bool Live => runner.LiveActive;
+        ILiveBodyExtras Extras => runner.liveSource as ILiveBodyExtras;
+        readonly BodyFrame visual = new BodyFrame(); BodyFrame frameThisUpdate;
+        HandSkeletonOverlay overlay; public bool SkeletonOverlay { get => overlay && overlay.enabled; set { if (overlay) overlay.SetVisible(value); } }
+        Vector3 rayDirL = Vector3.forward, rayDirR = Vector3.forward; float fps = 60f; string afterCalibration = "main"; int shownStatusLines = -1;
+        public PinchDetector PinchLeft => pinchL; public PinchDetector PinchRight => pinchR;
 
         void Awake()
         {
@@ -47,6 +52,7 @@ namespace TrafficDemo
             Tutorial.LessonStarted += l => StageLesson(l);
             Loc.Changed += () => { ShowPage(Page); RefreshHud(true); };
             if (ghost) ghost.gameObject.SetActive(false);
+            overlay = new GameObject("Hand Skeleton Overlay").AddComponent<HandSkeletonOverlay>(); overlay.Init(lineMaterial, runner.Mono(1f, 1f)); overlay.SetVisible(false);
         }
 
         void OnDestroy() { if (runner) runner.OrderProcessed -= OnOrder; }
@@ -98,6 +104,19 @@ namespace TrafficDemo
             if (ghost) ghost.gameObject.SetActive(m == GameMode.Tutorial);
             ShowPage(""); RefreshHud(true);
             if (spec && !Live && spec.current == SpectatorView.View.Eyes) spec.Set(SpectatorView.View.Officer);
+        }
+
+        public void Recalibrate()
+        {
+            afterCalibration = State == GameState.Paused ? "pause" : "main";
+            if (Live) { runner.Live.BeginCalibration(runner.Recognizer); Session.State = GameState.Calibration; runner.Paused = true; AnchorMenu(HeadYaw()); ShowPage("calibration"); }
+            else { runner.Recognizer.Cal.forwardYaw = 0; runner.Recognizer.Cal.calibrated = true; runner.Recognizer.ResetState(0); runner.Synth.BodyYaw = 0; runner.Synth.Neutral(); ShowPage(Page); }
+        }
+
+        void FinishCalibration()
+        {
+            if (afterCalibration == "pause" && Mode != GameMode.None) { Session.State = GameState.Paused; AnchorMenu(HeadYaw()); ShowPage("pause"); }
+            else { Session.State = GameState.Menu; AnchorMenu(HeadYaw()); ShowPage("main"); }
         }
 
         public void Pause()
@@ -207,11 +226,16 @@ namespace TrafficDemo
             if (runner.Pipeline == null) return;
             if (firstTick) { firstTick = false; if (spec) spec.Set(Live ? SpectatorView.View.Overview : SpectatorView.View.Eyes); if (spec) spec.Snap(); }
             clickCooldown -= Time.unscaledDeltaTime;
-            if (State == GameState.Calibration)
+            fps = Mathf.Lerp(fps, 1f / Mathf.Max(1e-4f, Time.unscaledDeltaTime), 0.05f);
+            frameThisUpdate = Live && Extras != null && Extras.FillVisual(visual) ? visual : runner.LastFrame;
+            if (State == GameState.Calibration && (!Live || !runner.Live.CalibrationRunning)) FinishCalibration();
+            if ((Page == "calibration" || Page == "tracking") && Time.frameCount % 6 == 0 && menu)
             {
-                if (!Live || (!runner.Live.CalibrationRunning && runner.Recognizer.Cal.calibrated)) { Session.State = GameState.Menu; AnchorMenu(HeadYaw()); ShowPage("main"); }
-                else if (Time.frameCount % 15 == 0) ShowPage("calibration");
+                // the status grows (warnings): rebuild the panel when its line count changes, otherwise just refresh the text
+                int lines = Page == "calibration" && Extras?.Calibrator != null ? Extras.Calibrator.Status(runner.Recognizer.Cal).Split('\n').Length : 0;
+                if (lines != shownStatusLines) { shownStatusLines = lines; ShowPage(Page); } else menu.Refresh();
             }
+            if (DeskInput.Down(KeyCode.F3)) SkeletonOverlay = !SkeletonOverlay;
             if (State == GameState.Playing && Mode == GameMode.Tutorial) TickTutorial();
             HandleKeys();
             HandleInteraction();
@@ -220,13 +244,15 @@ namespace TrafficDemo
 
         void LateUpdate()
         {
-            var f = runner.LastFrame; var g = runner.Recognizer;
-            if (f != null && f.Head.Valid)
+            // the avatar follows a pose sampled this rendered frame (live) instead of the last 50 Hz recognizer step
+            var f = Live && Extras != null && Extras.FillVisual(visual) ? visual : runner.LastFrame; var g = runner.Recognizer;
+            if (f != null && f.Head.Valid && g != null)
             {
                 var pose = OfficerAvatar.PoseFrom(f, g);
                 if (thirdPerson) thirdPerson.Apply(pose);
                 if (firstPerson) firstPerson.Apply(pose);
             }
+            if (overlay && overlay.enabled && f != null && g != null) overlay.Show(f, g);
             TickGhost(Time.deltaTime);
             if (spec)
             {
@@ -247,21 +273,21 @@ namespace TrafficDemo
 
         void HandleKeys()
         {
-            if (Input.GetKeyDown(KeyCode.Escape))
+            if (DeskInput.Down(KeyCode.Escape))
             {
                 if (State == GameState.Playing) Pause(); else if (State == GameState.Paused) Resume();
                 else if (State == GameState.Menu && Page != "main") ShowPage("main");
             }
-            if (Input.GetKeyDown(KeyCode.R) && !Live) { if (Mode != GameMode.None) Restart(); }
-            if (Input.GetKeyDown(KeyCode.M) && !Live && Mode == GameMode.SponsorDemo)
+            if (DeskInput.Down(KeyCode.R) && !Live) { if (Mode != GameMode.None) Restart(); }
+            if (DeskInput.Down(KeyCode.M) && !Live && Mode == GameMode.SponsorDemo)
             { runner.scenario = runner.scenario == Scenario.FullDemo ? Scenario.SingleCarMilestone : Scenario.FullDemo; runner.ResetDemo(); }
             if (menu && menu.gameObject.activeSelf && !Live)
             {
-                if (Input.GetKeyDown(KeyCode.DownArrow)) menu.MoveHover(1);
-                if (Input.GetKeyDown(KeyCode.UpArrow)) menu.MoveHover(-1);
-                if ((Input.GetKeyDown(KeyCode.Return) || Input.GetKeyDown(KeyCode.KeypadEnter)) && menu.Hover != null) Click(menu.Hover);
+                if (DeskInput.Down(KeyCode.DownArrow)) menu.MoveHover(1);
+                if (DeskInput.Down(KeyCode.UpArrow)) menu.MoveHover(-1);
+                if ((DeskInput.Down(KeyCode.Return) || DeskInput.Down(KeyCode.KeypadEnter)) && menu.Hover != null) Click(menu.Hover);
             }
-            if (Mode == GameMode.Tutorial && State == GameState.Playing && Input.GetKeyDown(KeyCode.Tab)) Tutorial.Skip();
+            if (Mode == GameMode.Tutorial && State == GameState.Playing && DeskInput.Down(KeyCode.Tab)) Tutorial.Skip();
         }
 
         // Mouse (desktop) and hand ray + pinch (headset). Menu pinches never reach the traffic pipeline.
@@ -273,23 +299,27 @@ namespace TrafficDemo
             {
                 cursorL?.Hide(); cursorR?.Hide();
                 var cam = runner.spectatorCamera; if (cam == null || !cam.enabled) return;
-                var ray = cam.ScreenPointToRay(Input.mousePosition);
+                var ray = cam.ScreenPointToRay(DeskInput.MousePosition);
                 foreach (var p in panels) if (p && p.Raycast(ray, out var b, out _)) { hover = b; break; }
-                click = Input.GetMouseButtonDown(0);
+                click = DeskInput.MouseDown();
             }
             else
             {
-                var f = runner.LastFrame; var g = runner.Recognizer;
+                var f = frameThisUpdate ?? runner.LastFrame; var g = runner.Recognizer;
                 bool any = false;
                 foreach (bool left in new[] { false, true })
                 {
                     var j = f != null ? (left ? f.LeftJoints : f.RightJoints) : default;
                     var pd = left ? pinchL : pinchR; var cur = left ? cursorL : cursorR;
-                    bool valid = f != null && (left ? g.LeftJointsValid : g.RightJointsValid);
-                    bool clicked = pd.Update(valid ? j : default);
-                    if (!valid || f == null) { cur?.Hide(); continue; }
+                    bool valid = f != null && f.Head.Valid && j.Valid && j.Age < g.Cfg.staleAfter;
+                    // a ray only from a raised hand in front of the body: hanging hands and traffic gestures do not aim at menus
+                    bool raised = valid && j.Wrist.y > f.Head.Position.y - 0.75f && Vector3.Dot(GestureRecognizer.Flat(j.Wrist - f.Head.Position), g.BodyForward) > 0.05f;
+                    bool clicked = pd.Update(raised ? j : default);
+                    if (!raised) { cur?.Hide(); continue; }
                     Vector3 origin = j.IndexProximal, dir = (j.IndexProximal - g.Shoulder(f, left)).normalized;
-                    var ray = new Ray(origin, dir); bool hitAny = false;
+                    ref Vector3 sm = ref left ? ref rayDirL : ref rayDirR;
+                    if (!pd.Pinching) sm = Vector3.Slerp(sm, dir, 1f - Mathf.Exp(-Time.unscaledDeltaTime / 0.06f)); // steady ray; frozen while pinching
+                    var ray = new Ray(origin, sm); bool hitAny = false;
                     foreach (var p in panels)
                         if (p && p.Raycast(ray, out var b, out var pt)) { hitAny = true; cur?.Show(origin, pt, pd.Pinching); if (hover == null) { hover = b; click |= clicked; } break; }
                     if (!hitAny) cur?.Hide();
@@ -324,7 +354,16 @@ namespace TrafficDemo
             {
                 case "calibration":
                     menu.Label(() => Loc.T("cal_title"), 0.04f, 0.7f);
-                    menu.Label(() => Wrap(runner.Live?.CalibrationPrompt ?? "", 46), 0.036f, 1f);
+                    menu.Label(() => TwoLines(Wrap(runner.Live?.CalibrationPrompt ?? "", 58)), 0.036f, 1f, 0.03f);
+                    menu.Label(() => Extras?.Calibrator != null ? Extras.Calibrator.Status(runner.Recognizer.Cal) : "\n\n\n", 0.026f, 0.85f, 0.03f, true);
+                    menu.RowSized(0.08f, ("calskip", () => Loc.T("cal_skip"), () => Extras?.SkipCalibrationStep()), ("calrestart", () => Loc.T("cal_restart"), Recalibrate));
+                    break;
+                case "tracking":
+                    menu.Label(() => Loc.T("trk_title"), 0.04f, 0.7f, 0.01f);
+                    menu.Label(TrackingText, 0.022f, 0.9f, 0.02f, true);
+                    menu.RowSized(0.075f, ("skeleton", () => Loc.T(SkeletonOverlay ? "trk_skeleton_on" : "trk_skeleton_off"), () => { SkeletonOverlay = !SkeletonOverlay; menu.Refresh(); }),
+                                          ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate));
+                    menu.Row(("back", () => Loc.T("menu_back"), () => ShowPage("main")));
                     break;
                 case "main":
                     menu.Label(() => Loc.T("subtitle"), 0.034f, 0.7f, 0.04f);
@@ -333,7 +372,8 @@ namespace TrafficDemo
                     menu.Row(("timer", () => Loc.T("menu_timer") + "  ›", () => ShowPage("difficulty")));
                     menu.Row(("demo", () => Loc.T("menu_demo"), () => StartMode(GameMode.SponsorDemo, Difficulty.Easy)));
                     LanguageRow();
-                    menu.RowSized(0.07f, ("recenter", () => Loc.T("menu_recenter"), () => { AnchorMenu(HeadYaw()); ShowPage(Page); }));
+                    menu.RowSized(0.07f, ("tracking", () => Loc.T("menu_tracking"), () => ShowPage("tracking")), ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate),
+                                         ("recenter", () => Loc.T("menu_recenter"), () => { AnchorMenu(HeadYaw()); ShowPage(Page); }));
                     menu.Label(() => Loc.T(Live ? "menu_hint_xr" : "menu_hint_desktop"), 0.026f, 0.55f);
                     break;
                 case "difficulty":
@@ -350,6 +390,7 @@ namespace TrafficDemo
                     menu.Row(("resume", () => Loc.T("menu_resume"), Resume));
                     menu.Row(("restart", () => Loc.T("menu_restart"), Restart));
                     menu.Row(("menu", () => Loc.T("menu_main"), ReturnToMenu));
+                    menu.RowSized(0.07f, ("recalibrate", () => Loc.T("menu_recalibrate"), Recalibrate));
                     LanguageRow();
                     break;
                 case "results":
@@ -364,7 +405,7 @@ namespace TrafficDemo
                     break;
                 }
             }
-            if (Live && runner.Recognizer != null && !runner.Recognizer.LeftJointsValid && !runner.Recognizer.RightJointsValid && page != "calibration")
+            if (Live && runner.Recognizer != null && !runner.Recognizer.LeftJointsValid && !runner.Recognizer.RightJointsValid && page != "calibration" && page != "tracking")
                 menu.Label(() => Loc.T("tracking_lost"), 0.03f, 1f);
             menu.Finish();
         }
@@ -377,6 +418,8 @@ namespace TrafficDemo
                 ("nl", () => (Loc.Current == Loc.Lang.NL ? "● " : "") + "Nederlands", () => Loc.Current = Loc.Lang.NL));
             foreach (var b in menu.Buttons.Skip(menu.Buttons.Count - 3)) b.Selected = b.Id == Loc.Current.ToString().ToLower();
         }
+
+        static string TwoLines(string s) => s.Contains("\n") ? s : s + "\n "; // fixed height: the prompt never overlaps the status
 
         static string Wrap(string s, int width)
         {
@@ -416,10 +459,61 @@ namespace TrafficDemo
                           : Mode == GameMode.Endless ? $"{s.Score}   <size=48>{Loc.T("hud_survived")} {s.Elapsed:0} s</size>"
                           : $"<size=48>{s.Cleared} {Loc.T("hud_cleared")}</size>";
             sOrder = OrderText();
-            sWarn = s.WarningKey == "" ? "" : "!  " + WarningText();
+            sWarn = s.WarningKey != "" ? "!  " + WarningText() : TrackingWarning();
             hudWarn.color = Color.white * (0.6f + 0.4f * Mathf.Abs(Mathf.Sin(Time.time * 6f)));
             sTut = Mode == GameMode.Tutorial ? TutorialText() : "";
             hud.Refresh();
+        }
+
+        // Live only: lost wrist trackers block arm orders; hidden fingers pause the finger gestures.
+        public string TrackingWarning()
+        {
+            if (!Live) return "";
+            var g = runner.Recognizer; if (g == null || !g.Cal.trackersIdentified) return "";
+            if (!g.LeftTrackerValid || !g.RightTrackerValid)
+                return "!  " + Loc.T("warn_tracker_lost", !g.LeftTrackerValid && !g.RightTrackerValid ? Loc.T("side_left") + " + " + Loc.T("side_right") : Loc.T(!g.LeftTrackerValid ? "side_left" : "side_right"));
+            // hands hanging at the sides are outside the cameras' view: that is normal, not a fault
+            var f = runner.LastFrame;
+            if (f != null && f.Head.Valid && ((InView(f, f.LeftTracker) && !g.LeftJointsValid) || (InView(f, f.RightTracker) && !g.RightJointsValid))) return Loc.T("warn_fingers_lost");
+            return "";
+        }
+
+        static bool InView(BodyFrame f, TrackedPose t)
+        {
+            if (!t.Valid) return false;
+            Vector3 d = t.Position - f.Head.Position;
+            return d.magnitude < 0.8f && Vector3.Angle(d, f.Head.Rotation * Vector3.forward) < 45f;
+        }
+
+        // Live tracking diagnostics (tracking test page).
+        public string TrackingText()
+        {
+            var g = runner.Recognizer; var sb = new System.Text.StringBuilder();
+            string A(float ms) => ms < 0 ? "n/a" : $"{ms:0} ms";
+            if (Live && Extras != null)
+            {
+                var st = Extras.Status;
+                sb.AppendLine($"Headset: {(st.HeadsetConnected ? "connected" : "NOT connected")}, {(st.HeadTracked ? "tracked" : "NOT tracked")}    camera-head offset {(st.CameraHeadOffsetM < 0 ? "n/a" : (st.CameraHeadOffsetM * 100).ToString("0.0") + " cm")}");
+                sb.AppendLine($"Left tracker: {(st.LeftTrackerConnected ? (st.LeftTrackerTracked ? "tracked" : "connected, NOT tracked") : "not assigned")}  age {A(st.LeftTrackerAgeMs)}  drops {st.LeftTrackerDrops}");
+                sb.AppendLine($"Right tracker: {(st.RightTrackerConnected ? (st.RightTrackerTracked ? "tracked" : "connected, NOT tracked") : "not assigned")}  age {A(st.RightTrackerAgeMs)}  drops {st.RightTrackerDrops}   (trackers seen: {st.TrackersSeen})");
+                sb.AppendLine($"Hand tracking: {(st.HandSubsystemRunning ? "running" : "NOT running")}   L {(st.LeftHandTracked ? "detected" : "--")} {st.LeftJointsValid}/26 joints  age {A(st.LeftHandAgeMs)}  drops {st.LeftHandDrops}");
+                sb.AppendLine($"                                 R {(st.RightHandTracked ? "detected" : "--")} {st.RightJointsValid}/26 joints  age {A(st.RightHandAgeMs)}  drops {st.RightHandDrops}");
+            }
+            else
+            {
+                var f = runner.LastFrame;
+                sb.AppendLine("DESKTOP REHEARSAL: synthetic body (no headset connected)");
+                int lj = f != null && f.LeftJoints.P != null ? f.LeftJoints.ValidCount : 0, rj = f != null && f.RightJoints.P != null ? f.RightJoints.ValidCount : 0;
+                sb.AppendLine($"Trackers L {(g.LeftTrackerValid ? "OK" : "--")} R {(g.RightTrackerValid ? "OK" : "--")}   hands L {lj}/26 R {rj}/26");
+            }
+            sb.AppendLine($"Pinch: L {(pinchL.Pinching ? "PINCH" : "-")}  R {(pinchR.Pinching ? "PINCH" : "-")}    clicks {Clicks}");
+            sb.AppendLine($"Gesture: {g.RawPose} (accepted {g.AcceptedPose})   fingers L {g.FingerPoseL} R {g.FingerPoseR}   whistle {(g.WhistleHand ? "yes" : "-")}");
+            sb.AppendLine($"Torso: {g.BodyYaw:0}° {g.TorsoSrc}  axis {g.BodyAxis}  head {g.HeadYawFromTorso:+0;-0}° from torso  {(g.TorsoConfident ? "confident" : "head turned far")}");
+            int conf = (g.HeadValid ? 20 : 0) + (g.LeftTrackerValid ? 20 : 0) + (g.RightTrackerValid ? 20 : 0) + (g.LeftJointsValid ? 20 : 0) + (g.RightJointsValid ? 20 : 0);
+            sb.AppendLine($"Tracking confidence: {conf}%    calibrated: {(g.Cal.calibrated ? "yes" : "no")}  eye {g.Cal.eyeHeight:0.00} m  arm {g.Cal.armReach:0.00} m");
+            sb.AppendLine($"Frame rate: {fps:0} fps ({1000f / Mathf.Max(1f, fps):0.0} ms)    tracking events: {runner.EventCount}");
+            for (int i = Mathf.Max(0, runner.RecentEvents.Count - 3); i < runner.RecentEvents.Count; i++) sb.AppendLine("  " + runner.RecentEvents[i]);
+            return sb.ToString().TrimEnd();
         }
 
         public string ModeKey() => Mode switch { GameMode.Tutorial => "mode_tutorial", GameMode.Endless => "mode_endless", GameMode.Timed => "mode_timed", GameMode.SponsorDemo => "mode_demo", _ => "mode_menu" };
