@@ -19,7 +19,7 @@ namespace TrafficDemo
         string DequeueEvent();          // diagnostics events (dropouts, roles, calibration); null when empty
     }
 
-    public enum SynthArm { Down, Up, Side, Reach, Point, Beckon, Scratch }
+    public enum SynthArm { Down, Up, Side, Reach, Point, Beckon, Scratch, Whistle, Palm }
 
     // Synthetic skeleton driven by editor keys. It produces the same BodyFrame a headset would,
     // so keys exercise the real recognizer and traffic logic. Labelled EDITOR_REHEARSAL everywhere.
@@ -30,6 +30,8 @@ namespace TrafficDemo
         public Vector3 PointTarget = new Vector3(0, 1, 20);
         public Vector3 BeckonTravel = Vector3.back; public double BeckonStart;
         public bool TrackersLost, FingersLost;
+        public bool PinchLeft, PinchRight;   // thumb on index tip (menu pinch)
+        public Vector3 PalmTarget = new Vector3(0, 1, 20);
         public float HeadHeight = 1.70f;
         public Calibration Cal = new Calibration();
 
@@ -73,6 +75,8 @@ namespace TrafficDemo
                 case SynthArm.Reach: return sh + (BodyRot * Vector3.forward) * 0.5f + Vector3.down * 0.1f;
                 case SynthArm.Point: return sh + (PointTarget - sh).normalized * 0.55f;
                 case SynthArm.Scratch: return HeadPos + Vector3.up * 0.06f + Side(left) * 0.08f;
+                case SynthArm.Whistle: return HeadPos + Vector3.down * Cal.mouthDrop + (Quaternion.Euler(0, BodyYaw + HeadYawOffset, 0) * Vector3.forward) * (Cal.mouthForward + 0.03f);
+                case SynthArm.Palm: return sh + GestureRecognizer.Flat(PalmTarget - sh).normalized * (reach * 0.85f);
                 case SynthArm.Beckon:
                 {
                     // hand out toward the car, pull toward the body, then sweep along the car's travel direction
@@ -93,18 +97,23 @@ namespace TrafficDemo
             bool inView = Vector3.Dot(toHand.normalized, headRot * Vector3.forward) > Mathf.Cos(65f * Mathf.Deg2Rad) && toHand.magnitude < 0.9f;
             if (FingersLost || !inView) return default;
             var arm = left ? Left : Right;
-            Vector3 d = arm == SynthArm.Point ? (PointTarget - wrist).normalized
+            Vector3 d = arm == SynthArm.Palm ? Vector3.up
+                      : arm == SynthArm.Point ? (PointTarget - wrist).normalized
                       : arm == SynthArm.Beckon ? GestureRecognizer.Flat(PointTarget - wrist).normalized
                       : (wrist - Shoulder(left)).normalized;
-            Vector3 lat = Vector3.Cross(Vector3.up, d).normalized; if (lat == Vector3.zero) lat = Vector3.right;
+            Vector3 lat = Vector3.Cross(Vector3.up, d).normalized; if (lat.sqrMagnitude < 0.01f) lat = BodyRot * Vector3.right;
             float ext = 0.08f, curl = 0.005f, relaxed = 0.035f;
-            float idx = arm == SynthArm.Point || arm == SynthArm.Beckon ? ext : relaxed;
-            float oth = arm == SynthArm.Beckon ? ext : arm == SynthArm.Point ? curl : relaxed;
+            bool open = arm == SynthArm.Beckon || arm == SynthArm.Palm;
+            float idx = arm == SynthArm.Point || open ? ext : relaxed;
+            float oth = open ? ext : arm == SynthArm.Point ? curl : relaxed;
             Vector3 jit = new Vector3(Mathf.Sin((float)t * 19f), Mathf.Sin((float)t * 23f), 0) * 0.0004f;
             Vector3 P(float spread) => wrist + d * 0.09f + lat * spread;
+            bool pinch = left ? PinchLeft : PinchRight;
+            Vector3 idxTip = P(0.03f) + d * idx + jit;
             return new HandJoints
             {
-                Valid = true, Wrist = wrist, Palm = wrist + d * 0.05f + jit,
+                Valid = true, Wrist = wrist, Palm = wrist + d * 0.05f + jit, HasThumb = true,
+                ThumbTip = pinch ? idxTip + lat * 0.008f : wrist + d * 0.06f + lat * 0.07f,
                 IndexProximal = P(0.03f), IndexTip = P(0.03f) + d * idx + jit,
                 MiddleProximal = P(0.01f), MiddleTip = P(0.01f) + d * oth,
                 RingProximal = P(-0.01f), RingTip = P(-0.01f) + d * oth,

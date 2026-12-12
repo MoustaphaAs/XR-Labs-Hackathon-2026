@@ -16,6 +16,7 @@ namespace TrafficDemo
     {
         public bool Valid; public float Age;
         public Vector3 Wrist, Palm, IndexProximal, IndexTip, MiddleProximal, MiddleTip, RingProximal, RingTip, LittleProximal, LittleTip;
+        public Vector3 ThumbTip; public bool HasThumb; // menu pinch only
     }
 
     public sealed class BodyFrame
@@ -36,6 +37,7 @@ namespace TrafficDemo
         public Vector3 leftTrackerToHand = new Vector3(0, -0.03f, 0);  // tracker local frame
         public Vector3 rightTrackerToHand = new Vector3(0, -0.03f, 0);
         public float chestYawOffset = 0f;       // chest tracker yaw minus body yaw
+        public float mouthDrop = 0.09f, mouthForward = 0.09f; // mouth anchor from the head pose (whistle)
         public bool calibrated;
     }
 
@@ -54,6 +56,10 @@ namespace TrafficDemo
         public float pointStableTime = 0.3f;
         public float fingerLossGrace = 0.25f;
         public float beckonToward = 0.10f, beckonSweep = 0.15f, beckonWindow = 0.7f;
+        public float whistleRadius = 0.12f, whistleHold = 0.25f, whistleRearm = 0.20f;
+        public float palmHold = 0.4f, palmFingersUp = 0.6f, palmMaxDy = 0.5f;
+        public float headYawFree = 65f;          // head may turn this far from the torso without lowering torso confidence
+        public float asymmetricReach = 0.30f;    // wrist-to-neck distance difference that marks a one-sided reach (no torso update)
     }
 
     public enum ArmPose { None, Down, Vertical, Lateral }
@@ -72,19 +78,24 @@ namespace TrafficDemo
         public float BodyYaw; public Axis BodyAxis = Axis.NorthSouth; public double TorsoHeldSince;
         public bool HeadValid, LeftTrackerValid, RightTrackerValid, LeftJointsValid, RightJointsValid, ChestValid;
         public string FingerPoseL = "-", FingerPoseR = "-", PointCandidate = "", LastNote = "";
+        public bool TorsoConfident = true; public float HeadYawFromTorso; public bool WhistleHand; public string PalmCandidate = "";
 
         string candidate = "neutral"; double candidateSince; double leftPoseAt = -1; string emittedFor = null; bool rearmedFlag;
         float torsoCandYaw; double torsoCandSince = -1;
         string pointId; double pointSince; double fingersLostSince = -1;
         readonly List<(double t, Vector3 p)> palmHist = new List<(double, Vector3)>();
         double beckonCooldownUntil;
+        double whistleSince = -1; bool whistleArmed = true; double palmSince = -1; string palmId; bool palmArmed = true;
 
         public void ResetState(float yaw)
         {
             BodyYaw = yaw; BodyAxis = Compass.AxisOfYaw(yaw); TorsoSrc = TorsoSource.Calibration;
             candidate = AcceptedPose = RawPose = "neutral"; emittedFor = null; leftPoseAt = -1; torsoCandSince = -1;
             pointId = null; palmHist.Clear(); fingersLostSince = -1;
+            whistleSince = -1; whistleArmed = true; palmSince = -1; palmId = null; palmArmed = true;
         }
+
+        public Vector3 Mouth(BodyFrame f) => f.Head.Position + Vector3.down * Cal.mouthDrop + Flat(f.Head.Rotation * Vector3.forward).normalized * Cal.mouthForward;
 
         public Vector3 BodyForward => Quaternion.Euler(0, BodyYaw, 0) * Vector3.forward;
         public Vector3 BodyRight => Quaternion.Euler(0, BodyYaw, 0) * Vector3.right;
@@ -111,8 +122,8 @@ namespace TrafficDemo
 
             if (!HeadValid) { RawPose = "no head tracking"; LeftArm = RightArm = ArmPose.None; ExpireIfNeeded(orders, selectedId, src, t, false); return orders; }
 
-            FingerPoseL = LeftJointsValid ? FingerPose(f.LeftJoints) : "lost";
-            FingerPoseR = RightJointsValid ? FingerPose(f.RightJoints) : "lost";
+            FingerPoseL = LeftJointsValid ? FingerPoseWithPalm(f.LeftJoints) : "lost";
+            FingerPoseR = RightJointsValid ? FingerPoseWithPalm(f.RightJoints) : "lost";
 
             // --- Torso heading ---
             UpdateTorso(f, t, orders, src);
@@ -120,8 +131,9 @@ namespace TrafficDemo
             // --- Arm poses ---
             // A visible pointing hand, or an open hand while a car is selected (beckon), never counts as a lateral stop arm.
             bool sel = selectedId != null;
-            LeftArm = LeftTrackerValid ? ClassifyArm(f, true, LeftArm, FingerPoseL == "point" || (sel && FingerPoseL == "open")) : ArmPose.None;
-            RightArm = RightTrackerValid ? ClassifyArm(f, false, RightArm, FingerPoseR == "point" || (sel && FingerPoseR == "open")) : ArmPose.None;
+            // A palm-stop hand (open, fingers up, aimed at a car) is not a lateral arm either.
+            LeftArm = LeftTrackerValid ? ClassifyArm(f, true, LeftArm, FingerPoseL == "point" || FingerPoseL == "palm" || (sel && FingerPoseL == "open")) : ArmPose.None;
+            RightArm = RightTrackerValid ? ClassifyArm(f, false, RightArm, FingerPoseR == "point" || FingerPoseR == "palm" || (sel && FingerPoseR == "open")) : ArmPose.None;
 
             // Priority: vertical > lateral > finger gestures.
             string raw;
@@ -150,6 +162,8 @@ namespace TrafficDemo
                     emittedFor = candidate; leftPoseAt = -1; rearmedFlag = false;
                 }
             }
+
+            Whistle(f, t, orders, src);
 
             // --- Finger gestures (only while no arm order pose is active) ---
             bool armBusy = raw != "neutral";
@@ -180,14 +194,20 @@ namespace TrafficDemo
         void UpdateTorso(BodyFrame f, double t, List<Order> orders, string src)
         {
             float? yaw = null; TorsoSource s = TorsoSource.Held;
-            bool fingerGesture = FingerPoseL == "point" || FingerPoseL == "open" || FingerPoseR == "point" || FingerPoseR == "open";
+            bool fingerGesture = FingerPoseL == "point" || FingerPoseL == "open" || FingerPoseL == "palm" || FingerPoseR == "point" || FingerPoseR == "open" || FingerPoseR == "palm";
+            // One arm in an order pose (single-arm stop, pointing): keep the previous reliable heading.
+            bool oneArm = (LeftArm == ArmPose.Vertical || LeftArm == ArmPose.Lateral) != (RightArm == ArmPose.Vertical || RightArm == ArmPose.Lateral);
+            HeadYawFromTorso = Mathf.DeltaAngle(BodyYaw, Compass.YawOf(Flat(f.Head.Rotation * Vector3.forward)));
+            TorsoConfident = Mathf.Abs(HeadYawFromTorso) <= Cfg.headYawFree || TorsoSrc == TorsoSource.HandsBaseline || TorsoSrc == TorsoSource.ChestTracker;
             if (ChestValid)
             {
                 yaw = Compass.YawOf(Flat(f.Chest.Rotation * Vector3.forward)) - Cal.chestYawOffset; s = TorsoSource.ChestTracker;
             }
-            else if (LeftTrackerValid && RightTrackerValid && !fingerGesture)
+            else if (LeftTrackerValid && RightTrackerValid && !fingerGesture && !oneArm)
             {
                 Vector3 hl = Hand(f, true), hr = Hand(f, false);
+                Vector3 nk = Neck(f);
+                if (Mathf.Abs((hl - nk).magnitude - (hr - nk).magnitude) > Cfg.asymmetricReach) { LastNote = "torso: one-sided reach ignored"; hl = hr; } // forces the baseline check to fail
                 Vector3 b = Flat(hr - hl);
                 if (b.magnitude >= Cfg.baselineMin && b.magnitude <= Cfg.baselineMax && Mathf.Abs(hr.y - hl.y) <= Cfg.baselineMaxDy)
                 {
@@ -219,13 +239,17 @@ namespace TrafficDemo
             }
         }
 
-        public static string FingerPose(HandJoints j)
+        public string FingerPoseWithPalm(HandJoints j) => FingerPose(j, Cfg.palmFingersUp);
+
+        public static string FingerPose(HandJoints j) => FingerPose(j, 2f);
+        // "palm": open hand with the fingers pointing up (traffic stop palm). fingersUp > 1 disables it.
+        public static string FingerPose(HandJoints j, float fingersUp)
         {
             bool Ext(Vector3 prox, Vector3 tip) => (tip - j.Wrist).magnitude - (prox - j.Wrist).magnitude > 0.045f;
             bool Curl(Vector3 prox, Vector3 tip) => (tip - j.Wrist).magnitude - (prox - j.Wrist).magnitude < 0.025f;
             bool ie = Ext(j.IndexProximal, j.IndexTip), me = Ext(j.MiddleProximal, j.MiddleTip), re = Ext(j.RingProximal, j.RingTip), le = Ext(j.LittleProximal, j.LittleTip);
             if (ie && Curl(j.MiddleProximal, j.MiddleTip) && Curl(j.RingProximal, j.RingTip) && Curl(j.LittleProximal, j.LittleTip)) return "point";
-            if (ie && me && re && le) return "open";
+            if (ie && me && re && le) return (j.MiddleTip - j.Wrist).normalized.y > fingersUp ? "palm" : "open";
             return "other";
         }
 
@@ -239,8 +263,39 @@ namespace TrafficDemo
                 orders.Add(new Order { Kind = OrderKind.Expire, Source = src, Detail = "finger tracking lost" });
         }
 
+        // Whistle: either hand held at the mouth. Attention only; re-arms once the hand leaves the mouth.
+        void Whistle(BodyFrame f, double t, List<Order> orders, string src)
+        {
+            Vector3 mouth = Mouth(f); float best = float.MaxValue;
+            if (LeftTrackerValid) best = Mathf.Min(best, (Hand(f, true) - mouth).magnitude);
+            if (RightTrackerValid) best = Mathf.Min(best, (Hand(f, false) - mouth).magnitude);
+            if (LeftJointsValid) best = Mathf.Min(best, Mathf.Min((f.LeftJoints.IndexTip - mouth).magnitude, (f.LeftJoints.Palm - mouth).magnitude));
+            if (RightJointsValid) best = Mathf.Min(best, Mathf.Min((f.RightJoints.IndexTip - mouth).magnitude, (f.RightJoints.Palm - mouth).magnitude));
+            WhistleHand = best <= Cfg.whistleRadius;
+            if (best > Cfg.whistleRearm) { whistleArmed = true; whistleSince = -1; return; }
+            if (!WhistleHand) { whistleSince = -1; return; }
+            if (whistleSince < 0) whistleSince = t;
+            if (whistleArmed && t - whistleSince >= Cfg.whistleHold) { orders.Add(Order.Of(OrderKind.Whistle, src)); whistleArmed = false; }
+        }
+
+        // Palm stop: arm out toward one car, open hand with fingers up, held still: targeted stop for that car.
+        void PalmStop(BodyFrame f, double t, List<Order> orders, Func<Vector3, Vector3, List<string>> query, string src)
+        {
+            bool left = LeftJointsValid && FingerPoseL == "palm", right = RightJointsValid && FingerPoseR == "palm";
+            if (!left && !right || query == null) { palmSince = -1; palmId = null; palmArmed = true; PalmCandidate = ""; return; }
+            bool useLeft = !right;
+            Vector3 sh = Shoulder(f, useLeft), hand = (useLeft ? f.LeftJoints : f.RightJoints).Palm, v = hand - sh;
+            if (v.magnitude < Cal.armReach * Cfg.extendStay || Mathf.Abs(v.normalized.y) > Cfg.palmMaxDy) { palmSince = -1; PalmCandidate = "palm: extend the arm toward the car"; return; }
+            var hits = query(sh, Flat(v).normalized);
+            if (hits.Count != 1) { palmSince = -1; palmId = null; PalmCandidate = hits.Count == 0 ? "palm: no car" : "palm: ambiguous"; return; }
+            if (palmId != hits[0]) { palmId = hits[0]; palmSince = t; palmArmed = true; }
+            PalmCandidate = "palm -> " + palmId;
+            if (palmArmed && t - palmSince >= Cfg.palmHold) { orders.Add(Order.Of(OrderKind.PalmStop, src, id: palmId)); palmArmed = false; }
+        }
+
         void FingerGestures(BodyFrame f, double t, List<Order> orders, Func<Vector3, Vector3, List<string>> query, Func<string, Vector3?> travelDir, string selectedId, string src)
         {
+            PalmStop(f, t, orders, query, src);
             // Pointing: either hand with valid joints.
             HandJoints? pj = null;
             if (LeftJointsValid && FingerPoseL == "point") pj = f.LeftJoints; else if (RightJointsValid && FingerPoseR == "point") pj = f.RightJoints;
@@ -294,5 +349,25 @@ namespace TrafficDemo
         // Valid = reported valid by the runtime AND updated recently. A pose the runtime stopped updating
         // (frozen at its old position) is lost; a stationary pose that keeps updating is valid.
         bool Fresh(bool valid, float age) => valid && age < Cfg.staleAfter;
+    }
+}
+
+namespace TrafficDemo
+{
+    // Index-thumb pinch for the world-space menu: separate close / release distances, one click per pinch,
+    // must release before the next click, cancelled (no click) when the hand stops being tracked.
+    public sealed class PinchDetector
+    {
+        public float Close = 0.02f, Release = 0.04f;
+        public bool Pinching { get; private set; }
+        public float Distance { get; private set; } = 1f;
+        public bool Update(HandJoints j)
+        {
+            if (!j.Valid || !j.HasThumb) { Pinching = false; Distance = 1f; return false; }
+            Distance = (j.ThumbTip - j.IndexTip).magnitude;
+            if (!Pinching && Distance < Close) { Pinching = true; return true; }
+            if (Pinching && Distance > Release) Pinching = false;
+            return false;
+        }
     }
 }

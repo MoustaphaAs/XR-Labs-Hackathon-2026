@@ -46,6 +46,14 @@ namespace TrafficDemo
             Synth.HeadYawOffset = Mathf.DeltaAngle(Synth.BodyYaw, Compass.YawOf(GestureRecognizer.Flat(Synth.PointTarget)));
         }
 
+        // Synthetic officer shows an open palm (fingers up) to a car, arm out, looking at it.
+        public void PalmAt(Vehicle target, bool left = false)
+        {
+            Synth.PalmTarget = Sim.CenterPosition(target) + Vector3.up * 0.75f;
+            if (left) Synth.Left = SynthArm.Palm; else Synth.Right = SynthArm.Palm;
+            Synth.HeadYawOffset = Mathf.DeltaAngle(Synth.BodyYaw, Compass.YawOf(GestureRecognizer.Flat(Synth.PalmTarget)));
+        }
+
         public void Beckon()
         {
             var v = Control.SelectedId != null ? Sim.Find(Control.SelectedId) : null;

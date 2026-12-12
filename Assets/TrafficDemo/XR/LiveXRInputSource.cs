@@ -205,6 +205,7 @@ namespace TrafficDemo.XR
             j.LittleProximal = P(XRHandJointID.LittleProximal); j.LittleTip = P(XRHandJointID.LittleTip);
             validCount = ok;
             j.Valid = ok == 10; // all ten required joints, this frame
+            int before = ok; j.ThumbTip = P(XRHandJointID.ThumbTip); j.HasThumb = ok > before; // optional: menu pinch only
             return j;
         }
 

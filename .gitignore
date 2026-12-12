@@ -27,3 +27,10 @@
 .idea/
 crashlytics-build.properties
 .utmp/
+# Large regenerable city data (source FBX is in FilesGameJam.zip; see README > City)
+/Assets/TrafficDemo/City/City_1_Map_FBX.fbx
+/Assets/TrafficDemo/City/City_1_Map_FBX.fbx.meta
+/Assets/TrafficDemo/City/Textures/
+/Assets/TrafficDemo/City/Textures.meta
+/Assets/TrafficDemo/City/Generated/
+/Assets/TrafficDemo/City/Generated.meta

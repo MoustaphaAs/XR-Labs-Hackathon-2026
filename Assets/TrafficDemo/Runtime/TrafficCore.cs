@@ -44,15 +44,19 @@ namespace TrafficDemo
         public readonly int Version;
         public readonly double AcceptedAt;
         public readonly string Source;
+        public readonly string[] Held;          // targeted palm stops: these cars stop whatever the lane order
 
-        public LanePolicy(PolicyMode mode, Axis stopAxis, string released, int version, double acceptedAt, string source)
-        { Mode = mode; StopAxis = stopAxis; ReleasedVehicle = released; Version = version; AcceptedAt = acceptedAt; Source = source; }
+        public LanePolicy(PolicyMode mode, Axis stopAxis, string released, int version, double acceptedAt, string source, string[] held = null)
+        { Mode = mode; StopAxis = stopAxis; ReleasedVehicle = released; Version = version; AcceptedAt = acceptedAt; Source = source; Held = held ?? Array.Empty<string>(); }
+
+        public bool IsHeld(string id) => id != null && Array.IndexOf(Held, id) >= 0;
 
         public static readonly LanePolicy Initial = new LanePolicy(PolicyMode.Normal, Axis.NorthSouth, null, 0, 0, "start");
 
         public ApproachState StateFor(Approach a, string vehicleId = null)
         {
             if (vehicleId != null && vehicleId == ReleasedVehicle) return ApproachState.MayDrive;
+            if (IsHeld(vehicleId)) return ApproachState.Stop;
             switch (Mode)
             {
                 case PolicyMode.GeneralStop: return ApproachState.Stop;
@@ -66,10 +70,10 @@ namespace TrafficDemo
             PolicyMode.GeneralStop => "GENERAL STOP",
             PolicyMode.Directional => $"DIRECTIONAL stop {(StopAxis == Axis.NorthSouth ? "N+S" : "E+W")}, go {(StopAxis == Axis.NorthSouth ? "E+W" : "N+S")}",
             _ => "NORMAL (priority to the right)"
-        } + (ReleasedVehicle != null ? $" + release {ReleasedVehicle}" : "");
+        } + (ReleasedVehicle != null ? $" + release {ReleasedVehicle}" : "") + (Held.Length > 0 ? $" + hold {string.Join("/", Held)}" : "");
     }
 
-    public enum OrderKind { None, GeneralStop, Directional, BodyAxis, Select, Beckon, Normal, Expire }
+    public enum OrderKind { None, GeneralStop, Directional, BodyAxis, Select, Beckon, Normal, Expire, Whistle, PalmStop }
 
     public struct Order
     {
@@ -80,6 +84,7 @@ namespace TrafficDemo
             OrderKind.Directional => $"Directional(facing {(Axis == Axis.NorthSouth ? "N/S" : "E/W")})",
             OrderKind.BodyAxis => $"BodyAxis({(Axis == Axis.NorthSouth ? "N/S" : "E/W")})",
             OrderKind.Select => $"Select({VehicleId})",
+            OrderKind.PalmStop => $"PalmStop({VehicleId})",
             OrderKind.Expire => $"Expire({Detail})",
             _ => Kind.ToString()
         };
@@ -103,6 +108,29 @@ namespace TrafficDemo
         public float presenceRange = 25f;   // distance before the stop line at which a car counts for priority
         public float maxYieldWait = 10f;    // a lead car yielding longer than this is let through by the car on its right (demo courtesy, prevents starvation)
         public float selectionTimeout = 6f;
+        // Game additions. Defaults keep the original rehearsal behaviour (fixed delay, courtesy on).
+        public float reactionDelayMin = -1f, reactionDelayMax = -1f; // >= 0: delay sampled per decision in [min, max]
+        public bool courtesyEnabled = true;  // the 10 s courtesy rule: rehearsal only, never in scored or training modes
+        public bool distractedIgnoreCrossTraffic = true; // a driver who missed the officer's stop also does not look at cross traffic
+        public int seed = 1;
+
+        // Lane geometry of the real City_1_Map junction (measured from the top-down render, Logs/TrafficDemo/photos/top_60m_full.png):
+        // 14 m roads, zebra 11.0-14.5 m from the centre, stop bar at 15.75 m, outer lane centre 5.25 m from the road axis.
+        public static SimConfig City() => new SimConfig
+        {
+            spawnDistance = 90f, boxHalf = 11f, crosswalkWidth = 3.5f, stopLineGap = 2.1f, // stopped front bumper 16.6 m out, behind the bar
+            exitDistance = 95f, laneOffset = 5.25f, presenceRange = 30f, cruiseSpeed = 9f,
+            reactionDelayMin = 0.4f, reactionDelayMax = 0.9f, courtesyEnabled = false
+        };
+    }
+
+    // Per-vehicle dynamics. Trucks are longer, keep a larger gap, accelerate slower and brake more gently.
+    [Serializable]
+    public struct VehicleProfile
+    {
+        public bool Truck; public float Length, Width, Cruise, Accel, ComfortDecel, MaxDecel, MinGap;
+        public static VehicleProfile Car(float length) => new VehicleProfile { Length = length, Width = 1.8f };   // other fields: SimConfig
+        public static VehicleProfile BoxTruck => new VehicleProfile { Truck = true, Length = 9.6f, Width = 2.5f, Cruise = 7.5f, Accel = 0.9f, ComfortDecel = 2.0f, MaxDecel = 4.0f, MinGap = 3.5f };
     }
 
     public enum VehiclePhase { Approaching, Entered, Cleared }
@@ -119,6 +147,13 @@ namespace TrafficDemo
         public bool Braking; public bool Waiting; public double WaitingSince = -1;
         public double LastBrakeLoggedForVersion = -1;
         public string WhyWaiting = "";
+        // dynamics (<= 0: use SimConfig)
+        public bool Truck; public float Cruise = -1, Accel = -1, ComfortDecel = -1, MaxDecel = -1, MinGap = -1;
+        public float Delay;                // reaction delay sampled for the current decision
+        // attention
+        public bool Distracted;            // misses the next officer stop until whistled at or palm-stopped
+        public int MissedVersion = -1;     // policy version this driver failed to notice (runs it)
+        public bool RunningStop => Distracted && MissedVersion >= 0;
     }
 
     public struct SimEvent { public double Time; public string Kind; public string VehicleId; public string Detail; }
@@ -133,7 +168,24 @@ namespace TrafficDemo
         public readonly List<SimEvent> Events = new List<SimEvent>();
         readonly int[] spawnCount = new int[4];
 
-        public TrafficSim(SimConfig cfg, TrafficController control) { Cfg = cfg; Control = control; }
+        public readonly List<string> Collisions = new List<string>();
+        readonly HashSet<string> collidedPairs = new HashSet<string>();
+        readonly System.Random rng;
+        public int SpawnBlocked;           // spawn attempts that found the queue at the spawn boundary
+
+        public TrafficSim(SimConfig cfg, TrafficController control) { Cfg = cfg; Control = control; rng = new System.Random(cfg.seed); }
+
+        public float CruiseOf(Vehicle v) => v.Cruise > 0 ? v.Cruise : Cfg.cruiseSpeed;
+        public float AccelOf(Vehicle v) => v.Accel > 0 ? v.Accel : Cfg.accel;
+        public float ComfortOf(Vehicle v) => v.ComfortDecel > 0 ? v.ComfortDecel : Cfg.comfortDecel;
+        public float MaxDecelOf(Vehicle v) => v.MaxDecel > 0 ? v.MaxDecel : Cfg.maxDecel;
+        public float GapOf(Vehicle v) => v.MinGap > 0 ? v.MinGap : Cfg.minGap;
+        public float SampleDelay() => Cfg.reactionDelayMin >= 0 ? Mathf.Lerp(Cfg.reactionDelayMin, Mathf.Max(Cfg.reactionDelayMin, Cfg.reactionDelayMax), (float)rng.NextDouble()) : Cfg.reactionDelay;
+        // Distance a driver needs to stop at the line from now: reaction distance plus braking at the vehicle's limit.
+        public float StopNeed(Vehicle v, float delay) => v.Speed * delay + v.Speed * v.Speed / (2f * MaxDecelOf(v));
+        public bool CanStillStop(Vehicle v) => v.Phase == VehiclePhase.Approaching && DistToStopLine(v) >= StopNeed(v, Cfg.reactionDelayMax >= 0 ? Cfg.reactionDelayMax : Cfg.reactionDelay);
+        // Rear bumper of the last car queued on an approach (S of the spawn point is 0).
+        public float QueueTailS(Approach a) { float m = float.MaxValue; foreach (var v in Vehicles) if (v.From == a && v.Phase == VehiclePhase.Approaching) m = Mathf.Min(m, v.S - v.Length); return m; }
 
         public float StopLineS => Cfg.spawnDistance - Cfg.boxHalf - Cfg.crosswalkWidth - Cfg.stopLineGap;
         public float CrosswalkStartS => Cfg.spawnDistance - Cfg.boxHalf - Cfg.crosswalkWidth;
@@ -143,16 +195,35 @@ namespace TrafficDemo
         public float DistToStopLine(Vehicle v) => StopLineS - v.S;
 
         public Vehicle Spawn(Approach from, int model = 0, float length = 4.3f, float startOffset = 0f, float speed = -1f)
+            => Spawn(from, VehicleProfile.Car(length), model, startOffset, speed);
+
+        public Vehicle Spawn(Approach from, VehicleProfile p, int model, float startOffset = 0f, float speed = -1f, bool distracted = false)
         {
             var v = new Vehicle
             {
-                Id = $"{from.ToString()[0]}{++spawnCount[(int)from]}", From = from, Model = model, Length = length,
-                S = startOffset, Speed = speed < 0 ? Cfg.cruiseSpeed : speed, Perceived = Control.Policy
+                Id = $"{(p.Truck ? "T" : "")}{from.ToString()[0]}{++spawnCount[(int)from]}", From = from, Model = model, Length = p.Length, Width = p.Width > 0 ? p.Width : 1.8f,
+                Truck = p.Truck, Cruise = p.Cruise, Accel = p.Accel, ComfortDecel = p.ComfortDecel, MaxDecel = p.MaxDecel, MinGap = p.MinGap,
+                S = startOffset, Perceived = Control.Policy, Distracted = distracted
             };
+            v.Speed = speed < 0 ? CruiseOf(v) : speed;
+            // A distracted driver did not see the order already standing at the junction either.
+            if (distracted && Control.Policy.StateFor(from, v.Id) == ApproachState.Stop) v.Perceived = new LanePolicy(PolicyMode.Normal, Control.Policy.StopAxis, null, -1, Time, "unseen");
             Vehicles.Add(v);
-            Log("spawn", v.Id, $"from={from} s={startOffset:0.0}");
+            Log("spawn", v.Id, $"from={from} s={startOffset:0.0}{(p.Truck ? ";truck" : "")}{(distracted ? ";distracted" : "")}");
             return v;
         }
+
+        // Whistle / palm stop: the driver looks up and acts on the current order after a reaction delay.
+        public bool Alert(Vehicle v, string why)
+        {
+            if (v == null || !v.Distracted) return false;
+            v.Distracted = false; v.MissedVersion = -1; v.Pending = null; v.ReactAt = double.MaxValue;
+            if (v.Perceived.Version < 0) v.Perceived = new LanePolicy(PolicyMode.Normal, Control.Policy.StopAxis, null, -2, Time, "unseen");
+            Log("alerted", v.Id, why); return true;
+        }
+        public int AlertAll(string why) { int n = 0; foreach (var v in Vehicles) if (v.Phase == VehiclePhase.Approaching && Alert(v, why)) n++; return n; }
+
+        public bool HasRoomToSpawn(Approach a, VehicleProfile p) => QueueTailS(a) > p.Length + (p.MinGap > 0 ? p.MinGap : Cfg.minGap) + 1f;
 
         public Vector3 WorldPosition(Vehicle v, float sOffset = 0f)
         {
@@ -180,10 +251,10 @@ namespace TrafficDemo
                 if (o == me || Compass.AxisOf(o.From) == Compass.AxisOf(me.From)) continue;
                 if (o.Phase == VehiclePhase.Entered) return true;
                 // A crossing car already committed to entering (moving, not braking, inside its stopping distance) that arrives first.
-                if (o.Phase == VehiclePhase.Approaching && o.Speed > 1f && !o.Braking)
+                if (o.Phase == VehiclePhase.Approaching && o.Speed > 1f && (!o.Braking || o.RunningStop))
                 {
                     float gap = BoxEntryS - o.S;
-                    if (gap < o.Speed * o.Speed / (2f * Cfg.comfortDecel) + 1f && gap < myGap) return true;
+                    if (gap < o.Speed * o.Speed / (2f * ComfortOf(o)) + 1f && gap < myGap) return true;
                 }
             }
             return false;
@@ -196,7 +267,7 @@ namespace TrafficDemo
             if (r == null || DistToStopLine(r) > Cfg.presenceRange) return false;
             if (r.Perceived.StateFor(r.From, r.Id) == ApproachState.Stop && !r.NoReturn) return false;
             if (AllFourPresent() && me.From == TieBreakWinner()) return false;
-            if (LongWaiter(me) && CanStopAtLine(r) && !(LongWaiter(r) && r.WaitingSince <= me.WaitingSince)) return false; // courtesy
+            if (Cfg.courtesyEnabled && LongWaiter(me) && CanStopAtLine(r) && !(LongWaiter(r) && r.WaitingSince <= me.WaitingSince)) return false; // courtesy (rehearsal only)
             return true;
         }
 
@@ -204,7 +275,7 @@ namespace TrafficDemo
         // The longest-waiting lead car goes once the car on its right can still stop comfortably; that car then lets it pass.
         bool LongWaiter(Vehicle v) => v != null && v.WaitingSince >= 0 && Time - v.WaitingSince > Cfg.maxYieldWait;
         // Firmer than comfort braking, so a car that started to give way does not lose the ability one step later and drive on.
-        bool CanStopAtLine(Vehicle v) => v.Phase == VehiclePhase.Approaching && !v.NoReturn && DistToStopLine(v) >= v.Speed * v.Speed / (Cfg.comfortDecel + Cfg.maxDecel);
+        bool CanStopAtLine(Vehicle v) => v.Phase == VehiclePhase.Approaching && !v.NoReturn && DistToStopLine(v) >= v.Speed * v.Speed / (ComfortOf(v) + MaxDecelOf(v));
         string CourtesyHold(Vehicle v)
         {
             var l = LeadOf(Compass.LeftOf(v.From));
@@ -212,6 +283,15 @@ namespace TrafficDemo
             if (l.Perceived.StateFor(l.From, l.Id) != ApproachState.Yield) return null;
             if (LongWaiter(v) && v.WaitingSince <= l.WaitingSince) return null;
             return $"lets {l.Id} go (waited {Time - l.WaitingSince:0} s)";
+        }
+
+        // Downstream clearance: do not enter unless the whole vehicle fits on the exit road behind a stopped car there.
+        bool ExitBlocked(Vehicle me)
+        {
+            float need = Cfg.spawnDistance + Cfg.boxHalf + me.Length + GapOf(me);
+            foreach (var o in Vehicles)
+                if (o != me && o.From == me.From && o.Phase != VehiclePhase.Approaching && o.Speed < 0.5f && o.S - o.Length < need) return true;
+            return false;
         }
 
         bool AllFourPresent()
@@ -226,12 +306,14 @@ namespace TrafficDemo
         public string HoldReason(Vehicle v)
         {
             if (v.NoReturn) return null;
+            if (v.RunningStop && Cfg.distractedIgnoreCrossTraffic) return null; // eyes on the phone: drives straight on
             var st = v.Perceived.StateFor(v.From, v.Id);
             if (st == ApproachState.Stop)
                 return v.Perceived.Mode == PolicyMode.GeneralStop ? "general stop" : "officer: chest/back faces this road";
             if (PathOccupiedAgainst(v)) return "conflicting traffic in junction";
             if (st == ApproachState.Yield && RightHasPriority(v)) return $"yield to {Compass.RightOf(v.From)} (priority to the right)";
-            if (st == ApproachState.Yield) return CourtesyHold(v);
+            if (ExitBlocked(v)) return "exit road blocked";
+            if (st == ApproachState.Yield && Cfg.courtesyEnabled) return CourtesyHold(v);
             return null;
         }
 
@@ -242,14 +324,23 @@ namespace TrafficDemo
             foreach (var v in Vehicles)
             {
                 if (v.Phase == VehiclePhase.Cleared) continue;
+                if (v.MissedVersion == policy.Version) continue; // still not looking
                 if (v.Pending == null ? v.Perceived.Version != policy.Version : v.Pending.Version != policy.Version)
                 {
-                    // New order: driver acts after the reaction delay. Point of no return evaluated now.
-                    v.Pending = policy; v.ReactAt = Time + Cfg.reactionDelay;
-                    if (v.Phase == VehiclePhase.Approaching && policy.StateFor(v.From, v.Id) == ApproachState.Stop
-                        && v.Perceived.StateFor(v.From, v.Id) != ApproachState.Stop)
+                    bool becomesStop = policy.StateFor(v.From, v.Id) == ApproachState.Stop && v.Perceived.StateFor(v.From, v.Id) != ApproachState.Stop;
+                    if (v.Distracted && becomesStop && v.Phase == VehiclePhase.Approaching)
                     {
-                        float need = v.Speed * Cfg.reactionDelay + v.Speed * v.Speed / (2f * Cfg.maxDecel);
+                        // Distracted driver misses the stop entirely and keeps going on the old order.
+                        if (v.MissedVersion < 0) Log("missed_stop", v.Id, $"policy_v={policy.Version}");
+                        v.MissedVersion = policy.Version; v.Pending = null; v.ReactAt = double.MaxValue; continue;
+                    }
+                    if (v.MissedVersion >= 0 && !becomesStop) v.MissedVersion = -1; // the order it missed is gone
+                    // New order: driver acts after the reaction delay. Point of no return evaluated now.
+                    v.Delay = SampleDelay();
+                    v.Pending = policy; v.ReactAt = Time + v.Delay;
+                    if (v.Phase == VehiclePhase.Approaching && becomesStop)
+                    {
+                        float need = StopNeed(v, v.Delay);
                         bool canStop = DistToStopLine(v) >= need;
                         if (!canStop && !v.NoReturn) { v.NoReturn = true; Log("no_return", v.Id, $"d={DistToStopLine(v):0.0} need={need:0.0}"); }
                     }
@@ -276,14 +367,15 @@ namespace TrafficDemo
                 Vehicle leader = (i > 0 && Vehicles[i - 1].From == v.From) ? Vehicles[i - 1] : null;
                 if (leader != null)
                 {
-                    float behind = leader.S - leader.Length - Cfg.minGap;
+                    float behind = leader.S - leader.Length - GapOf(v);
                     if (behind < stopAt) { stopAt = behind; why = $"queued behind {leader.Id}"; }
                 }
                 float dist = stopAt - v.S;
-                float vTarget = stopAt == float.MaxValue ? Cfg.cruiseSpeed : Mathf.Min(Cfg.cruiseSpeed, Mathf.Sqrt(2f * Cfg.comfortDecel * Mathf.Max(0f, dist - 0.05f)));
+                float cruise = CruiseOf(v);
+                float vTarget = stopAt == float.MaxValue ? cruise : Mathf.Min(cruise, Mathf.Sqrt(2f * ComfortOf(v) * Mathf.Max(0f, dist - 0.05f)));
                 bool wasBraking = v.Braking;
-                if (v.Speed > vTarget + 0.01f) { v.Speed = Mathf.Max(vTarget, v.Speed - Cfg.maxDecel * dt); v.Braking = true; }
-                else { v.Speed = Mathf.Min(vTarget, v.Speed + Cfg.accel * dt); v.Braking = false; }
+                if (v.Speed > vTarget + 0.01f) { v.Speed = Mathf.Max(vTarget, v.Speed - MaxDecelOf(v) * dt); v.Braking = true; }
+                else { v.Speed = Mathf.Min(vTarget, v.Speed + AccelOf(v) * dt); v.Braking = false; }
                 if (v.Braking && !wasBraking && v.LastBrakeLoggedForVersion != v.Perceived.Version)
                 {
                     v.LastBrakeLoggedForVersion = v.Perceived.Version;
@@ -304,10 +396,32 @@ namespace TrafficDemo
                 }
                 if (v.Phase == VehiclePhase.Entered && v.S >= BoxExitS(v)) { v.Phase = VehiclePhase.Cleared; Log("clear", v.Id, ""); }
             }
+            DetectCollisions();
             // Cleared cars drive on down the exit road and are removed out of view.
             foreach (var v in Vehicles) if (v.Phase == VehiclePhase.Cleared && v.S > DespawnS) Log("despawn", v.Id, $"s={v.S:0.0}");
             Vehicles.RemoveAll(v => v.Phase == VehiclePhase.Cleared && v.S > DespawnS);
             Control.Tick(this, Time);
+        }
+
+        // Footprint overlap (all routes are axis-aligned): crossing traffic in the box, or a rear-end in a lane.
+        void DetectCollisions()
+        {
+            for (int i = 0; i < Vehicles.Count; i++)
+                for (int j = i + 1; j < Vehicles.Count; j++)
+                {
+                    var a = Vehicles[i]; var b = Vehicles[j];
+                    if (!Overlap(a, b)) continue;
+                    string key = string.CompareOrdinal(a.Id, b.Id) < 0 ? a.Id + "|" + b.Id : b.Id + "|" + a.Id;
+                    if (!collidedPairs.Add(key)) continue;
+                    Collisions.Add(key); Log("collision", a.Id, $"with={b.Id}");
+                }
+        }
+
+        public bool Overlap(Vehicle a, Vehicle b)
+        {
+            Vector2 Half(Vehicle v) { var d = Compass.TravelDir(v.From); return Mathf.Abs(d.x) > 0.5f ? new Vector2(v.Length * 0.5f, v.Width * 0.5f) : new Vector2(v.Width * 0.5f, v.Length * 0.5f); }
+            Vector3 ca = CenterPosition(a), cb = CenterPosition(b); Vector2 ha = Half(a), hb = Half(b);
+            return Mathf.Abs(ca.x - cb.x) < ha.x + hb.x - 0.05f && Mathf.Abs(ca.z - cb.z) < ha.y + hb.y - 0.05f;
         }
 
         float PerpOf(Vehicle v, Vector3 origin, Vector3 dir)
@@ -349,15 +463,34 @@ namespace TrafficDemo
         public readonly List<SimEvent> Events = new List<SimEvent>();
         public string LastOrder = "-"; public string LastOrderSource = "-"; public string LastRejection = "";
 
-        void SetPolicy(PolicyMode m, Axis axis, string released, double t, string src)
-        { Policy = new LanePolicy(m, axis, released, Policy.Version + 1, t, src); Log(t, "policy", null, Policy.Describe() + $";src={src}"); }
+        void SetPolicy(PolicyMode m, Axis axis, string released, double t, string src, string[] held = null)
+        { Policy = new LanePolicy(m, axis, released, Policy.Version + 1, t, src, held ?? Policy.Held); Log(t, "policy", null, Policy.Describe() + $";src={src}"); }
+        static string[] Without(string[] a, string id) => Array.FindAll(a, x => x != id);
 
         public bool Apply(Order o, double t, TrafficSim sim)
         {
             switch (o.Kind)
             {
                 case OrderKind.Normal:
-                    ClearSelection(t, "reset"); SetPolicy(PolicyMode.Normal, Policy.StopAxis, null, t, o.Source); break;
+                    ClearSelection(t, "reset"); SetPolicy(PolicyMode.Normal, Policy.StopAxis, null, t, o.Source, Array.Empty<string>()); break;
+                case OrderKind.Whistle:
+                {
+                    int n = sim != null ? sim.AlertAll("whistle") : 0;
+                    Log(t, "whistle", null, $"alerted={n};src={o.Source}"); break; // attention only: never grants movement
+                }
+                case OrderKind.PalmStop:
+                {
+                    var v = sim?.Find(o.VehicleId);
+                    if (v == null) return Reject(t, o, "target not found");
+                    if (v.Phase != VehiclePhase.Approaching) return Reject(t, o, "target already in the junction");
+                    sim.Alert(v, "palm stop");
+                    if (Policy.IsHeld(v.Id)) return Reject(t, o, "already held");
+                    if (!sim.CanStillStop(v)) return Reject(t, o, "too close to stop");
+                    if (SelectedId == v.Id) ClearSelection(t, "palm stop");
+                    var held = new string[Policy.Held.Length + 1]; Policy.Held.CopyTo(held, 0); held[held.Length - 1] = v.Id;
+                    SetPolicy(Policy.Mode, Policy.StopAxis, Policy.ReleasedVehicle == v.Id ? null : Policy.ReleasedVehicle, t, o.Source, held);
+                    Log(t, "palm_stop", v.Id, $"src={o.Source}"); break;
+                }
                 case OrderKind.GeneralStop:
                     ClearSelection(t, "superseded by general stop");
                     SetPolicy(PolicyMode.GeneralStop, Policy.StopAxis, null, t, o.Source); break; // drops pending release
@@ -381,7 +514,7 @@ namespace TrafficDemo
                 {
                     if (SelectedId == null) return Reject(t, o, "beckon without a target");
                     string id = SelectedId; SelectedId = null; // one-shot
-                    SetPolicy(Policy.Mode, Policy.StopAxis, id, t, o.Source);
+                    SetPolicy(Policy.Mode, Policy.StopAxis, id, t, o.Source, Without(Policy.Held, id));
                     Log(t, "release", id, $"src={o.Source}"); break;
                 }
                 case OrderKind.Expire:
@@ -405,10 +538,16 @@ namespace TrafficDemo
         { if (SelectedId != null) { Log(t, "selection_expired", SelectedId, why); SelectedId = null; } }
 
         public void ConsumeRelease(string id, double t)
-        { if (Policy.ReleasedVehicle == id) { Policy = new LanePolicy(Policy.Mode, Policy.StopAxis, null, Policy.Version + 1, t, "release consumed"); Log(t, "release_consumed", id, ""); } }
+        { if (Policy.ReleasedVehicle == id) { Policy = new LanePolicy(Policy.Mode, Policy.StopAxis, null, Policy.Version + 1, t, "release consumed", Policy.Held); Log(t, "release_consumed", id, ""); } }
 
         public void Tick(TrafficSim sim, double t)
         {
+            // A targeted stop ends once its car is gone or past the line.
+            foreach (var id in Policy.Held)
+            {
+                var hv = sim.Find(id);
+                if (hv == null || hv.Phase != VehiclePhase.Approaching) { SetPolicy(Policy.Mode, Policy.StopAxis, Policy.ReleasedVehicle, t, "hold ended", Without(Policy.Held, id)); break; }
+            }
             if (SelectedId == null) return;
             var v = sim.Find(SelectedId);
             if (v == null || v.Phase != VehiclePhase.Approaching) ClearSelection(t, "target vanished");
