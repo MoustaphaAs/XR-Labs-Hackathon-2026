@@ -73,7 +73,7 @@ namespace TrafficDemo.EditorTools
         public static void BuildFocus3Batch() => Run(() =>
         {
             ConfigureFocus3Android();
-            TrafficSceneBuilder.Build(BuildTarget.Android, "Builds/Focus3/TrafficControlVR_Focus3.apk");
+            RoadPoliceSceneBuilder.BuildPlayer(BuildTarget.Android, "Builds/Focus3/TrafficControlVR_Focus3.apk", RoadPoliceSceneBuilder.LightScene); // the game, light city variant
         });
 
         // PC streaming candidate (only if Sam confirms a Windows OpenXR route). Standalone XR is restored to "no loader" afterwards.

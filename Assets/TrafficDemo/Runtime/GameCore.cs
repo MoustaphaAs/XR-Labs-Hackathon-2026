@@ -255,6 +255,7 @@ namespace TrafficDemo
             ["diff_easy_desc"] = new[] { "Calm traffic, every driver obeys", "Trafic calme, tous obéissent", "Rustig verkeer, iedereen gehoorzaamt" },
             ["diff_medium_desc"] = new[] { "Busier, some distracted drivers", "Plus dense, quelques distraits", "Drukker, soms afgeleide chauffeurs" },
             ["diff_hard_desc"] = new[] { "Rush hour, trucks, many distracted", "Heure de pointe, camions, distraits", "Spits, vrachtwagens, veel afgeleid" },
+            ["menu_pause_btn"] = new[] { "Pause", "Pause", "Pauze" },
             ["menu_pause"] = new[] { "Paused", "Pause", "Gepauzeerd" },
             ["menu_resume"] = new[] { "Resume", "Reprendre", "Hervatten" },
             ["menu_restart"] = new[] { "Restart", "Recommencer", "Opnieuw" },

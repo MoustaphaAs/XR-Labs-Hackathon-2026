@@ -13,7 +13,7 @@ namespace TrafficDemo.EditorTools
     {
         public const string Root = "Assets/TrafficDemo";
         public const string ScenePath = Root + "/Scenes/TrafficDemo.unity";
-        static readonly string[] ModelPaths = { Root + "/Models/Golf.fbx", Root + "/Models/Van.fbx", Root + "/Models/LandCruiser.fbx" };
+        public static readonly string[] ModelPaths = { Root + "/Models/Golf.fbx", Root + "/Models/Van.fbx", Root + "/Models/LandCruiser.fbx" };
 
         [MenuItem("XR Labs/Traffic Demo/Build Scene")]
         public static void BuildScene()
@@ -91,7 +91,7 @@ namespace TrafficDemo.EditorTools
             Debug.Log($"[TrafficDemo] Scene built: {ScenePath}; live adapter bound: {liveType != null}; models: {string.Join(",", runner.carModels.Select(m => m ? m.name : "MISSING"))}");
         }
 
-        static Material MatAsset(string name, Color c, string shader = "Standard")
+        public static Material MatAsset(string name, Color c, string shader = "Standard")
         {
             string p = $"{Root}/Materials/{name}.mat";
             var m = AssetDatabase.LoadAssetAtPath<Material>(p);

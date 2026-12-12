@@ -6,6 +6,12 @@ EditorBuildSettings:
   serializedVersion: 2
   m_Scenes:
   - enabled: 1
+    path: Assets/TrafficDemo/Scenes/RoadPoliceCity.unity
+    guid: a7036ba8ba6a65a4abcd6a0669f6e49c
+  - enabled: 1
+    path: Assets/TrafficDemo/Scenes/RoadPoliceCity_Light.unity
+    guid: daecccf19200dba40b2e75481f119aab
+  - enabled: 1
     path: Assets/TrafficDemo/Scenes/TrafficDemo.unity
     guid: dfcc06af18ac6ca448f31007c71cf62a
   m_configObjects:

@@ -42,6 +42,7 @@ namespace TrafficDemo
         public string LogPath => log?.Path;
         public BodyFrame LastFrame { get; private set; }
 
+        string lastNoteSent = "";
         SessionLog log; System.Random rng; StreamWriter diag; double nextDiag; bool[] lastValid = new bool[6]; float acc; double nextSample; readonly double[] nextSpawn = new double[4];
         int simEventsSeen, ctlEventsSeen; double beckonEndAt = -1; int pointCycle;
         bool showHelp = true, showDiag; string note = ""; float noteAt = -10f; string lastNote = "";
@@ -51,7 +52,20 @@ namespace TrafficDemo
         LineRenderer armL, armR, pointRay; Transform torsoVis, headVis;
         Font font; const float Step = 0.02f;
 
-        IBodyInputSource Live => liveSource as IBodyInputSource;
+        public IBodyInputSource Live => liveSource as IBodyInputSource;
+        public bool LiveActive => Live != null && Live.IsAvailable;
+
+        [Header("Game (city scene; unused by the rehearsal scene)")]
+        public bool monochrome;
+        public Material monoMaterial, glowMaterial;
+        public GameObject truckPrefab;
+        [HideInInspector] public bool Paused;                 // menus: traffic frozen, tracking still read
+        [HideInInspector] public bool gameKeysExternal;       // a GameDirector owns R / M / N / Esc
+        public SpawnScheduler Scheduler { get; set; }
+        public GameSession Session { get; set; }
+        public event System.Action<Order, bool> OrderProcessed;
+        public event System.Action<string> Noted;
+        double synthResetAt = -1; bool wasPaused;
 
         void Awake()
         {
@@ -65,15 +79,27 @@ namespace TrafficDemo
         public void CloseLogs() { log?.Dispose(); log = null; diag?.Dispose(); diag = null; }
         void OnApplicationPause(bool p) { if (p) log?.Flush(); }
 
-        public void ResetDemo()
+        public void ResetDemo() => ResetDemo(true);
+        public void ResetDemo(bool stage)
         {
             foreach (var v in views.Values) Destroy(v.root);
             views.Clear();
+            var keepYaw = Pipeline != null ? Synth.BodyYaw : 0f;
             Pipeline = new DemoPipeline(sim, gestures, Pipeline?.Recognizer.Cal);
+            if (Pipeline.Recognizer.Cal.calibrated) { Synth.BodyYaw = keepYaw; Recognizer.ResetState(keepYaw); }
             rng = new System.Random(seed);
-            simEventsSeen = ctlEventsSeen = 0; acc = 0; nextSample = 0; beckonEndAt = -1;
-            Stage();
+            simEventsSeen = ctlEventsSeen = 0; acc = 0; nextSample = 0; beckonEndAt = -1; synthResetAt = -1;
+            if (stage) Stage();
             OpenLog();
+        }
+
+        // City scene: swap in a configuration (game mode) and start from an empty or staged junction.
+        public void Configure(SimConfig cfg, int newSeed, bool stage) { sim = cfg; seed = newSeed; cfg.seed = newSeed; ResetDemo(stage); }
+
+        public (int model, float length) PickCar(System.Random r)
+        {
+            int m = carModels.Length > 0 ? r.Next(carModels.Length) : r.Next(3);
+            return (m, m < modelLengths.Length ? modelLengths[m] : 4.3f);
         }
 
         void OpenLog()
@@ -136,6 +162,7 @@ namespace TrafficDemo
             if ((live ? "LIVE_XR" : "EDITOR_REHEARSAL") != ActiveSource) OpenLog();
             if (rigCamera) rigCamera.enabled = live;
             if (spectatorCamera) spectatorCamera.enabled = !live || !Application.isMobilePlatform;
+            if (note != lastNoteSent) { lastNoteSent = note; Noted?.Invoke(note); }
             HandleKeys(live);
             acc += Mathf.Min(Time.deltaTime, 0.1f);
             while (acc >= Step) { acc -= Step; StepOnce(Step, live); }
@@ -147,12 +174,28 @@ namespace TrafficDemo
             double t = Sim.Time + dt;
             var f = new BodyFrame { Time = t };
             if (live) { if (!Live.Fill(f, Recognizer.Cal)) f.Source = "LIVE_XR(no frame)"; else f.Source = "LIVE_XR"; }
-            else { f = Synth.Frame(t); if (beckonEndAt > 0 && t > beckonEndAt) { Synth.Right = SynthArm.Down; Synth.HeadYawOffset = 0; beckonEndAt = -1; } }
+            else
+            {
+                f = Synth.Frame(t);
+                if (beckonEndAt > 0 && t > beckonEndAt) { Synth.Right = SynthArm.Down; Synth.HeadYawOffset = 0; beckonEndAt = -1; }
+                if (synthResetAt > 0 && t > synthResetAt) { Synth.Neutral(); synthResetAt = -1; }
+            }
             LastFrame = f;
+            if (Paused)
+            {
+                // menus: tracking state stays current for the hand ray and pinch; any gesture output is discarded, never an order
+                if (live) { Recognizer.Update(f, null, null, null); for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) Diag(t, "EVENT " + e); }
+                wasPaused = true; return;
+            }
+            if (wasPaused) { wasPaused = false; if (live) Recognizer.ResetState(Recognizer.BodyYaw); } // a pose held in the menu must not fire on resume
             if (live) for (string e = Live.DequeueEvent(); e != null; e = Live.DequeueEvent()) { log.Row(t, "xr_event", Recognizer, Control, "", "", e); Diag(t, "EVENT " + e); }
-            AutoSpawn(t);
+            if (Scheduler != null) Scheduler.Tick(Sim, t, PickCar); else AutoSpawn(t);
             foreach (var (o, ok) in Pipeline.Step(dt, f, !(live && Live.CalibrationRunning)))
+            {
                 if (o.Kind != OrderKind.Expire) log.Row(t, ok ? "order_accepted" : "order_rejected", Recognizer, Control, o.ToString(), o.VehicleId, Control.LastRejection);
+                OrderProcessed?.Invoke(o, ok);
+            }
+            Session?.Tick(Sim, dt);
             DrainEvents();
             if (t >= nextSample) { nextSample = t + 0.2; log.Row(t, "sample", Recognizer, Control, "", "", Recognizer.LastNote); }
             if (t >= nextDiag) { nextDiag = t + 1.0; Diag(t, "SNAPSHOT\n" + HudText(true)); }
@@ -169,8 +212,11 @@ namespace TrafficDemo
         void HandleKeys(bool live)
         {
             if (Input.GetKeyDown(KeyCode.F1)) showHelp = !showHelp;
-            if (Input.GetKeyDown(KeyCode.R)) { ResetDemo(); note = "reset"; return; }
-            if (Input.GetKeyDown(KeyCode.M)) { scenario = scenario == Scenario.FullDemo ? Scenario.SingleCarMilestone : Scenario.FullDemo; ResetDemo(); return; }
+            if (!gameKeysExternal)
+            {
+                if (Input.GetKeyDown(KeyCode.R)) { ResetDemo(); note = "reset"; return; }
+                if (Input.GetKeyDown(KeyCode.M)) { scenario = scenario == Scenario.FullDemo ? Scenario.SingleCarMilestone : Scenario.FullDemo; ResetDemo(); return; }
+            }
             if (Input.GetKeyDown(KeyCode.E)) { log.Flush(); note = "log flushed: " + log.Path; }
             if (Input.GetKeyDown(KeyCode.C))
             {
@@ -199,12 +245,23 @@ namespace TrafficDemo
             if (Input.GetKeyDown(KeyCode.F)) { s.FingersLost = !s.FingersLost; note = "finger tracking " + (s.FingersLost ? "LOST" : "restored"); }
             if (Input.GetKeyDown(KeyCode.T)) { s.TrackersLost = !s.TrackersLost; note = "hand trackers " + (s.TrackersLost ? "LOST" : "restored"); }
             if (Input.GetKeyDown(KeyCode.P)) PointAtNext();
-            if (Input.GetKeyDown(KeyCode.N)) ReturnToNormal();
+            if (Input.GetKeyDown(KeyCode.N)) { if (Session != null && (Session.Scored || Session.Mode == GameMode.Tutorial)) note = "N (operator reset) is rehearsal-only: not available in scored or training modes"; else ReturnToNormal(); }
+            if (Input.GetKeyDown(KeyCode.W)) { s.Right = SynthArm.Whistle; synthResetAt = Sim.Time + 0.7; note = "whistle (hand to mouth)"; }
+            if (Input.GetKeyDown(KeyCode.G)) PalmAtNearest();
             if (Input.GetKeyDown(KeyCode.K))
             {
                 string id = Control.SelectedId;
                 Pipeline.Beckon(); beckonEndAt = Sim.Time + 1.3; note = "beckon" + (id == null ? " (no target selected)" : " " + id);
             }
+        }
+
+        // Rehearsal: open palm toward the nearest approaching lead car that can still stop.
+        public bool PalmAtNearest()
+        {
+            Vehicle best = null;
+            for (int i = 0; i < 4; i++) { var l = Sim.LeadOf((Approach)i); if (l != null && !l.Waiting && Sim.CanStillStop(l) && !Control.Policy.IsHeld(l.Id) && (best == null || l.S > best.S)) best = l; }
+            if (best == null) { note = "no approaching car that can still stop"; return false; }
+            Pipeline.PalmAt(best); synthResetAt = Sim.Time + 0.9; note = "palm stop toward " + best.Id; return true;
         }
 
         public bool PointAtNext()
@@ -229,7 +286,18 @@ namespace TrafficDemo
         public void PointAt(Vehicle target) { Pipeline.PointAt(target); note = "point at " + target.Id; }
 
         // ---------------- visuals ----------------
-        sealed class CarView { public GameObject root; public TextMesh label; public Renderer roof; public LineRenderer outline; public float length; }
+        sealed class CarView { public GameObject root; public TextMesh label; public Renderer roof; public LineRenderer outline; public float length; public Renderer[] brake; public Transform plate; public bool lastBrake; }
+        readonly Dictionary<string, Material> monoCache = new Dictionary<string, Material>();
+        public Material Mono(float gray, float emission = 0f)
+        {
+            string k = $"{gray:0.00}|{emission:0.00}";
+            if (monoCache.TryGetValue(k, out var m) && m) return m;
+            m = monoMaterial ? new Material(monoMaterial) : new Material(Shader.Find("TrafficDemo/Mono") ?? Shader.Find("Standard"));
+            m.SetColor("_Color", new Color(gray, gray, gray)); m.color = new Color(gray, gray, gray); if (m.HasProperty("_Emission")) m.SetFloat("_Emission", emission); m.mainTexture = null;
+            m.enableInstancing = true; monoCache[k] = m; return m;
+        }
+        // Monochrome identities: Golf light grey, Van white, Land Cruiser dark grey, truck mid grey.
+        static readonly float[] ModelGray = { 0.72f, 0.95f, 0.28f };
 
         Material Mat(Color c) { var m = baseMaterial ? new Material(baseMaterial) : new Material(Shader.Find("Standard")); m.color = c; return m; }
         LineRenderer Line(Transform parent, Color c, float w)
@@ -251,7 +319,8 @@ namespace TrafficDemo
             {
                 var a = (Approach)i;
                 var go = new GameObject("Board_" + a);
-                go.transform.position = Compass.FromDir(a) * 15f + Vector3.up * 6f + Vector3.Cross(Vector3.up, Compass.FromDir(a)) * -7f;
+                float bd = monochrome ? sim.boxHalf + sim.crosswalkWidth + sim.stopLineGap + 2f : 15f, side = monochrome ? -8.5f : -7f; // city: just behind the stop bar, over the kerb
+                go.transform.position = Compass.FromDir(a) * bd + Vector3.up * 6f + Vector3.Cross(Vector3.up, Compass.FromDir(a)) * side;
                 go.transform.rotation = Quaternion.LookRotation(Compass.FromDir(a));
                 boards[i] = Text(go.transform, Vector3.zero, 0.14f, Color.white);
             }
@@ -278,13 +347,18 @@ namespace TrafficDemo
         {
             var cv = new CarView { root = new GameObject("Car_" + v.Id), length = v.Length };
             GameObject body;
-            if (v.Model < carModels.Length && carModels[v.Model] != null)
+            if (!v.Truck && v.Model >= 0 && v.Model < carModels.Length && carModels[v.Model] != null)
             {
                 body = Instantiate(carModels[v.Model]);
                 foreach (var c in body.GetComponentsInChildren<Collider>()) Destroy(c);
                 NormalizeModel(body, v.Length, v.Model < modelYawOffsets.Length ? modelYawOffsets[v.Model] : 0);
-                var tint = Mat(ModelTints[v.Model % ModelTints.Length]); // imported models have no textures: tint for identification
+                var tint = monochrome ? Mono(ModelGray[v.Model % ModelGray.Length]) : Mat(ModelTints[v.Model % ModelTints.Length]); // imported models have no textures
                 foreach (var r in body.GetComponentsInChildren<Renderer>()) r.sharedMaterials = Enumerable.Repeat(tint, r.sharedMaterials.Length).ToArray();
+            }
+            else if (v.Truck)
+            {
+                body = truckPrefab ? Instantiate(truckPrefab) : VehicleFactory.BuildTruck(g => Mono(g), v.Length, v.Width);
+                foreach (var c in body.GetComponentsInChildren<Collider>()) Destroy(c);
             }
             else
             {
@@ -295,10 +369,27 @@ namespace TrafficDemo
             body.transform.SetParent(cv.root.transform, true);
             var roof = GameObject.CreatePrimitive(PrimitiveType.Sphere); Destroy(roof.GetComponent<Collider>());
             roof.transform.SetParent(cv.root.transform, false); roof.transform.localPosition = Vector3.up * 2.3f; roof.transform.localScale = Vector3.one * 0.45f;
-            cv.roof = roof.GetComponent<Renderer>(); cv.roof.material = Mat(Color.green);
-            cv.label = Text(cv.root.transform, Vector3.up * 3.2f, 0.14f, Color.white);
-            cv.outline = Line(cv.root.transform, Color.yellow, 0.08f); cv.outline.useWorldSpace = false; cv.outline.loop = false;
-            Vector3 h = new Vector3(v.Width * 0.6f, 0, v.Length * 0.6f); float top = 1.9f;
+            cv.roof = roof.GetComponent<Renderer>(); cv.roof.material = monochrome ? Mono(1f) : Mat(Color.green);
+            float height = v.Truck ? 3.6f : 1.9f;
+            if (v.Truck) roof.transform.localPosition = Vector3.up * (height + 0.5f);
+            cv.label = Text(cv.root.transform, Vector3.up * (height + 1.3f), 0.14f, Color.white);
+            if (monochrome)
+            {
+                // dark plate behind the label for contrast in a grey world; brake lights at the rear
+                var plate = GameObject.CreatePrimitive(PrimitiveType.Quad); Destroy(plate.GetComponent<Collider>());
+                plate.transform.SetParent(cv.label.transform, false); plate.transform.localPosition = new Vector3(0, 0, 0.02f); plate.transform.localScale = new Vector3(2.6f, 0.62f, 1f);
+                plate.GetComponent<Renderer>().sharedMaterial = Mono(0.06f); cv.plate = plate.transform;
+                cv.brake = new Renderer[2];
+                for (int k = 0; k < 2; k++)
+                {
+                    var bl = GameObject.CreatePrimitive(PrimitiveType.Cube); Destroy(bl.GetComponent<Collider>());
+                    bl.transform.SetParent(cv.root.transform, false); bl.transform.localScale = new Vector3(0.32f, 0.14f, 0.06f);
+                    bl.transform.localPosition = new Vector3((k == 0 ? -1 : 1) * (v.Width * 0.5f - 0.2f), v.Truck ? 1.0f : 0.85f, -v.Length * 0.5f - 0.02f);
+                    cv.brake[k] = bl.GetComponent<Renderer>(); cv.brake[k].sharedMaterial = Mono(0.18f);
+                }
+            }
+            cv.outline = Line(cv.root.transform, monochrome ? Color.white : Color.yellow, monochrome ? 0.12f : 0.08f); cv.outline.useWorldSpace = false; cv.outline.loop = false;
+            Vector3 h = new Vector3(v.Width * 0.6f, 0, v.Length * 0.6f); float top = height;
             var pts = new[] { new Vector3(-h.x, 0.05f, -h.z), new Vector3(h.x, 0.05f, -h.z), new Vector3(h.x, 0.05f, h.z), new Vector3(-h.x, 0.05f, h.z), new Vector3(-h.x, 0.05f, -h.z),
                               new Vector3(-h.x, top, -h.z), new Vector3(h.x, top, -h.z), new Vector3(h.x, top, h.z), new Vector3(-h.x, top, h.z), new Vector3(-h.x, top, -h.z) };
             cv.outline.positionCount = pts.Length; cv.outline.SetPositions(pts); cv.outline.enabled = false;
@@ -331,11 +422,15 @@ namespace TrafficDemo
                 if (!views.TryGetValue(v.Id, out var cv)) views[v.Id] = cv = MakeCar(v);
                 cv.root.transform.SetPositionAndRotation(Sim.CenterPosition(v), Quaternion.LookRotation(Compass.TravelDir(v.From)));
                 bool sel = v.Id == Control.SelectedId, released = v.Id == Control.Policy.ReleasedVehicle;
-                Color c = v.Waiting ? Color.red : v.Braking ? new Color(1f, 0.5f, 0f) : Color.green;
-                cv.roof.material.color = c;
-                cv.outline.enabled = sel;
-                cv.label.text = v.Id + (sel ? "\nSELECTED" : released ? "\nRELEASED" : v.NoReturn ? "\nclearing" : v.Waiting ? "\nSTOP" : "");
-                cv.label.color = sel ? Color.yellow : released ? Color.cyan : Color.white;
+                if (monochrome) MonoCarState(v, cv, sel, released);
+                else
+                {
+                    Color c = v.Waiting ? Color.red : v.Braking ? new Color(1f, 0.5f, 0f) : Color.green;
+                    cv.roof.material.color = c;
+                    cv.outline.enabled = sel;
+                    cv.label.text = v.Id + (sel ? "\nSELECTED" : released ? "\nRELEASED" : v.NoReturn ? "\nclearing" : v.Waiting ? "\nSTOP" : "");
+                    cv.label.color = sel ? Color.yellow : released ? Color.cyan : Color.white;
+                }
                 if (spectatorCamera && spectatorCamera.enabled) cv.label.transform.rotation = Quaternion.LookRotation(cv.label.transform.position - spectatorCamera.transform.position);
                 else if (rigCamera) cv.label.transform.rotation = Quaternion.LookRotation(cv.label.transform.position - rigCamera.transform.position);
             }
@@ -346,25 +441,64 @@ namespace TrafficDemo
                 var a = (Approach)i; var st = Control.Policy.StateFor(a);
                 // Lane state only; per-car reasons are on each car label and in the F2 diagnostics.
                 int queued = Sim.Vehicles.Count(v => v.From == a && v.Waiting);
-                boards[i].text = $"{a.ToString().ToUpper()}  {StateLabel(st)}" + (queued > 0 ? $"\n{queued} waiting" : "");
-                boards[i].color = st == ApproachState.Stop ? new Color(1f, 0.35f, 0.3f) : st == ApproachState.MayDrive ? new Color(0.4f, 1f, 0.4f) : Color.white;
+                if (monochrome)
+                {
+                    float stall = Session != null ? Session.StalledFor[i] : 0f;
+                    string warn = Session != null && Session.HasLosses && stall >= Session.Rules.gridlockWarnSeconds ? $"\n! {Mathf.CeilToInt(Session.Rules.gridlockSeconds - stall)} s" : "";
+                    boards[i].text = $"{Loc.Road(a.ToString())}\n{(st == ApproachState.Stop ? "■ " + Loc.T("label_stop") : st == ApproachState.MayDrive ? "▲ " + Loc.T("label_go") : "◊ " + Loc.T("order_normal"))}" + (queued > 0 ? $"  ·  {queued}" : "") + warn;
+                    float pulse = warn != "" ? 0.55f + 0.45f * Mathf.Abs(Mathf.Sin(Time.time * 6f)) : 1f;
+                    boards[i].color = (st == ApproachState.Yield ? new Color(0.7f, 0.7f, 0.7f) : Color.white) * pulse;
+                }
+                else
+                {
+                    boards[i].text = $"{a.ToString().ToUpper()}  {StateLabel(st)}" + (queued > 0 ? $"\n{queued} waiting" : "");
+                    boards[i].color = st == ApproachState.Stop ? new Color(1f, 0.35f, 0.3f) : st == ApproachState.MayDrive ? new Color(0.4f, 1f, 0.4f) : Color.white;
+                }
                 Camera cam = spectatorCamera && spectatorCamera.enabled ? spectatorCamera : rigCamera;
                 if (cam) boards[i].transform.rotation = Quaternion.LookRotation(boards[i].transform.position - cam.transform.position);
             }
 
             var f = LastFrame; var g = Recognizer;
+            if (monochrome && torsoVis.gameObject.activeSelf) { torsoVis.gameObject.SetActive(false); headVis.gameObject.SetActive(false); armL.enabled = armR.enabled = false; }
             if (f != null && f.Head.Valid)
             {
+                if (!monochrome) {
                 headVis.position = f.Head.Position; headVis.rotation = f.Head.Rotation;
                 torsoVis.rotation = Quaternion.Euler(0, g.BodyYaw, 0);
                 torsoVis.position = new Vector3(f.Head.Position.x, 1.05f, f.Head.Position.z);
                 SetArm(armL, g.LeftTrackerValid, g.Shoulder(f, true), g.Hand(f, true));
-                SetArm(armR, g.RightTrackerValid, g.Shoulder(f, false), g.Hand(f, false));
+                SetArm(armR, g.RightTrackerValid, g.Shoulder(f, false), g.Hand(f, false)); }
                 HandJoints? pj = g.FingerPoseR == "point" ? f.RightJoints : g.FingerPoseL == "point" ? f.LeftJoints : (HandJoints?)null;
                 pointRay.enabled = pj.HasValue;
                 if (pj.HasValue) { pointRay.SetPosition(0, pj.Value.IndexTip); pointRay.SetPosition(1, pj.Value.IndexTip + (pj.Value.IndexTip - pj.Value.IndexProximal).normalized * 40f); }
             }
-            if (hmdHud) { hmdHud.gameObject.SetActive(rigCamera && rigCamera.enabled); hmdHud.text = HudText(false); }
+            if (hmdHud) { hmdHud.gameObject.SetActive(rigCamera && rigCamera.enabled && (!monochrome || showDiag || Session == null)); hmdHud.text = HudText(false); }
+        }
+
+        // Grey-scale feedback: value, outline, icon and text distinguish every state.
+        void MonoCarState(Vehicle v, CarView cv, bool sel, bool released)
+        {
+            var st = v.Perceived.StateFor(v.From, v.Id);
+            bool held = Control.Policy.IsHeld(v.Id);
+            string icon, text; float roof;
+            if (sel) { icon = "●"; text = Loc.T("label_selected"); roof = 1f; }
+            else if (v.Distracted) { icon = "(!)"; text = Loc.T("label_distracted"); roof = 0.5f + 0.5f * Mathf.Abs(Mathf.Sin(Time.time * 7f)); }
+            else if (released) { icon = "▲"; text = Loc.T("label_released"); roof = 1f; }
+            else if (held) { icon = "■"; text = Loc.T("label_held"); roof = 0.05f; }
+            else if (v.NoReturn) { icon = "»"; text = Loc.T("label_clearing"); roof = 0.8f; }
+            else if (v.Waiting && st == ApproachState.Stop) { icon = "■"; text = Loc.T("label_stop"); roof = 0.05f; }
+            else if (v.Waiting) { icon = "◊"; text = ""; roof = 0.35f; }
+            else if (v.Phase == VehiclePhase.Approaching && st == ApproachState.MayDrive) { icon = "▲"; text = Loc.T("label_go"); roof = 1f; }
+            else { icon = ""; text = ""; roof = v.Braking ? 0.4f : 0.85f; }
+            cv.roof.sharedMaterial = Mono(Mathf.Round(roof * 10f) / 10f, roof > 0.9f ? 0.6f : 0f);
+            cv.roof.enabled = v.Phase == VehiclePhase.Approaching;
+            cv.label.text = Paused || icon == "" && text == "" ? "" : $"{icon} {text}".Trim() + $"\n<size=34>{v.Id}</size>"; // labels draw on top: hidden behind menus
+            cv.label.richText = true;
+            cv.label.color = sel || released || v.Distracted ? Color.white : new Color(0.85f, 0.85f, 0.85f);
+            if (cv.plate) { cv.plate.gameObject.SetActive(cv.label.text != ""); cv.plate.localScale = new Vector3(Mathf.Max(1.6f, 0.36f * Mathf.Max(text.Length + 2, v.Id.Length)), 1.05f, 1f); cv.plate.localPosition = new Vector3(0, -0.12f, 0.02f); }
+            cv.outline.enabled = sel || v.Distracted && Mathf.Repeat(Time.time, 0.6f) < 0.3f;
+            cv.outline.widthMultiplier = sel ? 1f + 0.4f * Mathf.Sin(Time.time * 5f) : 0.5f;
+            if (cv.brake != null && cv.lastBrake != v.Braking) { cv.lastBrake = v.Braking; foreach (var b in cv.brake) b.sharedMaterial = v.Braking ? Mono(1f, 1f) : Mono(0.18f); }
         }
 
         void Diag(double t, string text) { if (diag == null) return; diag.WriteLine($"[{t:0.00}s {System.DateTime.UtcNow:HH:mm:ss.fff}Z] {text}"); diag.Flush(); }
@@ -405,8 +539,14 @@ namespace TrafficDemo
 
         // ---------------- spectator HUD (jury view) ----------------
         GUIStyle sTitle, sBig, sSmall, sBody, sChip, sBadge; Texture2D white;
-        static readonly Color Panel = new Color(0.06f, 0.07f, 0.09f, 0.82f), Red = new Color(0.92f, 0.26f, 0.24f), Green = new Color(0.27f, 0.78f, 0.38f),
-            Amber = new Color(0.98f, 0.70f, 0.18f), Grey = new Color(0.62f, 0.66f, 0.72f), Cyan = new Color(0.30f, 0.80f, 0.95f);
+        static readonly Color Panel = new Color(0.06f, 0.07f, 0.09f, 0.82f);
+        // the city game is monochrome: states differ by value, text and icon instead of hue
+        Color Red => monochrome ? new Color(0.20f, 0.20f, 0.20f) : new Color(0.92f, 0.26f, 0.24f);
+        Color Green => monochrome ? new Color(0.58f, 0.58f, 0.58f) : new Color(0.27f, 0.78f, 0.38f);
+        Color Amber => monochrome ? new Color(0.40f, 0.40f, 0.40f) : new Color(0.98f, 0.70f, 0.18f);
+        Color Grey => monochrome ? new Color(0.65f, 0.65f, 0.65f) : new Color(0.62f, 0.66f, 0.72f);
+        Color Cyan => monochrome ? new Color(0.85f, 0.85f, 0.85f) : new Color(0.30f, 0.80f, 0.95f);
+        string C(string hex) { if (!monochrome || !ColorUtility.TryParseHtmlString(hex, out var c)) return hex; float l = c.r * 0.299f + c.g * 0.587f + c.b * 0.114f; return Hex(new Color(l, l, l)); }
 
         void Styles(float k)
         {
@@ -429,11 +569,11 @@ namespace TrafficDemo
 
             // title + input badge
             var title = new Rect(m, m, 360 * k, 64 * k); Fill(title, Panel);
-            GUI.Label(new Rect(title.x + 14 * k, title.y + 6 * k, 340 * k, 30 * k), "TRAFFIC OFFICER  <color=#8fa3b8>VR</color>", sTitle);
+            GUI.Label(new Rect(title.x + 14 * k, title.y + 6 * k, 340 * k, 30 * k), $"{(monochrome ? "ROAD POLICE" : "TRAFFIC OFFICER")}  <color={C("#8fa3b8")}>{(monochrome ? "XR" : "VR")}</color>", sTitle);
             bool liveSrc = ActiveSource == "LIVE_XR";
             var badge = new Rect(title.x + 14 * k, title.y + 36 * k, 150 * k, 20 * k); Fill(badge, liveSrc ? Green : Amber);
             GUI.Label(badge, liveSrc ? "LIVE  VIVE FOCUS 3" : "EDITOR REHEARSAL", sBadge);
-            GUI.Label(new Rect(badge.xMax + 10 * k, badge.y, 180 * k, 20 * k), $"<color=#8fa3b8>t = {Sim.Time:0.0} s   cam: {(SpecView ? SpecView.Name : "-")}</color>", sSmall);
+            GUI.Label(new Rect(badge.xMax + 10 * k, badge.y, 180 * k, 20 * k), $"<color={C("#8fa3b8")}>t = {Sim.Time:0.0} s   cam: {(SpecView ? SpecView.Name : "-")}</color>", sSmall);
 
             // current lane order (centre)
             string order; Color oc;
@@ -442,14 +582,14 @@ namespace TrafficDemo
             else { order = "PRIORITY TO THE RIGHT"; oc = Grey; }
             var ob = new Rect(W * 0.5f - 330 * k, m, 660 * k, 84 * k); Fill(ob, Panel); Fill(new Rect(ob.x, ob.yMax - 4 * k, ob.width, 4 * k), oc);
             GUI.Label(new Rect(ob.x, ob.y + 4 * k, ob.width, 46 * k), $"<color={Hex(oc)}>{order}</color>", sBig);
-            string rel = pol.ReleasedVehicle != null ? $"   ·   released: <color={Hex(Cyan)}>{pol.ReleasedVehicle}</color>" : c.SelectedId != null ? $"   ·   selected: <color=#ffe14d>{c.SelectedId}</color>" : "";
-            GUI.Label(new Rect(ob.x, ob.y + 50 * k, ob.width, 24 * k), $"<color=#b9c4d0>last order: {c.LastOrder}  [{c.LastOrderSource}]{rel}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+            string rel = pol.ReleasedVehicle != null ? $"   ·   released: <color={Hex(Cyan)}>{pol.ReleasedVehicle}</color>" : c.SelectedId != null ? $"   ·   selected: <color={C("#ffe14d")}>{c.SelectedId}</color>" : "";
+            GUI.Label(new Rect(ob.x, ob.y + 50 * k, ob.width, 24 * k), $"<color={C("#b9c4d0")}>last order: {c.LastOrder}  [{c.LastOrderSource}]{rel}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
 
             // lane chips (compass)
             float cs = 64 * k; var cb = new Rect(W - m - cs * 3 - 20 * k, m, cs * 3 + 20 * k, cs * 3 + 52 * k); Fill(cb, Panel);
             Vector2 ctr = new Vector2(cb.x + cb.width / 2, cb.y + 10 * k + cs * 1.5f);
             Fill(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), new Color(1, 1, 1, 0.06f));
-            GUI.Label(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), $"<color=#8fa3b8>{(g.BodyAxis == Axis.NorthSouth ? "faces\nN/S" : "faces\nE/W")}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+            GUI.Label(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), $"<color={C("#8fa3b8")}>{(g.BodyAxis == Axis.NorthSouth ? "faces\nN/S" : "faces\nE/W")}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
             Vector2[] off = { new Vector2(0, -1), new Vector2(1, 0), new Vector2(0, 1), new Vector2(-1, 0) };
             for (int i = 0; i < 4; i++)
             {
@@ -461,7 +601,7 @@ namespace TrafficDemo
                 GUI.Label(r, $"{a.ToString()[0]}\n<size={Mathf.RoundToInt(11 * k)}>{(st == ApproachState.Stop ? "STOP" : st == ApproachState.MayDrive ? "GO" : "YIELD")} · {q}</size>", sChip);
             }
             int passed = Sim.Events.Count(e => e.Kind == "clear");
-            GUI.Label(new Rect(cb.x + 10 * k, cb.yMax - 36 * k, cb.width - 20 * k, 30 * k), $"<color=#b9c4d0>cars through: {passed}   on screen: {Sim.Vehicles.Count}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+            GUI.Label(new Rect(cb.x + 10 * k, cb.yMax - 36 * k, cb.width - 20 * k, 30 * k), $"<color={C("#b9c4d0")}>cars through: {passed}   on screen: {Sim.Vehicles.Count}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
 
             // officer status (bottom-left)
             var sb = new Rect(m, H - m - 128 * k, 420 * k, 128 * k); Fill(sb, Panel);
@@ -486,17 +626,18 @@ namespace TrafficDemo
             // key help (bottom-right)
             if (showHelp)
             {
-                var hb = new Rect(W - m - 380 * k, H - m - 300 * k, 380 * k, 300 * k); Fill(hb, Panel);
+                var hb = new Rect(W - m - 380 * k, H - m - 330 * k, 380 * k, 330 * k); Fill(hb, Panel);
                 GUI.Label(new Rect(hb.x + 14 * k, hb.y + 8 * k, hb.width - 28 * k, hb.height - 12 * k),
                     (liveSrc ? "<b>LIVE</b>: orders come only from the headset.\nC calibrate   V camera   F2 diagnostics   F1 help\n" :
-                    "<b>REHEARSAL KEYS</b> <color=#8fa3b8>(drive a synthetic officer)</color>\n" +
+                    $"<b>REHEARSAL KEYS</b> <color={C("#8fa3b8")}>(drive a synthetic officer)</color>\n" +
                     "<b>1</b> neutral   <b>2</b> raise right arm (general stop)\n" +
                     "<b>3</b> both arms horizontal   <b>4</b> left arm horizontal\n" +
                     "<b>5</b> lower arms   <b>H</b> head turn (view only)\n" +
                     "<b>B</b> body quarter turn   <b>P</b> point at waiting car\n" +
                     "<b>K</b> beckon   <b>S</b> head scratch   <b>X</b> reach\n" +
                     "<b>F</b> finger loss   <b>T</b> tracker loss   <b>C</b> calibrate\n" +
-                    "<b>N</b> operator: back to priority to the right\n" +
+                    "<b>W</b> whistle   <b>G</b> palm stop (nearest car)\n" +
+                    (Session != null ? "<b>Esc</b> pause / menu   <b>Tab</b> skip lesson\n" : "<b>N</b> operator: back to priority to the right\n") +
                     "<b>R</b> reset   <b>M</b> milestone/full   <b>E</b> flush log\n" +
                     "<b>V</b> camera view   <b>F2</b> diagnostics   <b>F1</b> hide help"), sSmall);
             }

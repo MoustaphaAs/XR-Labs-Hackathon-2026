@@ -1,4 +1,20 @@
-# TrafficControlVR: XR Labs traffic-control demo
+# TrafficControlVR: Road Police XR (XR Labs Hackathon)
+
+**The game** (`Assets/TrafficDemo/Scenes/RoadPoliceCity.unity`): you stand at the centre of the real city junction from `FilesGameJam.zip` and direct traffic with your body. Monochrome city, vehicles, officer and interface. World-space menu with Tutorial, Endless, Timer (Easy / Medium / Hard), the original six-beat sponsor demo, and English / French / Dutch. Hand ray + pinch in the headset; mouse and keys on the desktop.
+
+| Read | For |
+|---|---|
+| [Docs/ARCHITECTURE.md](Docs/ARCHITECTURE.md) | code layers, body recognition, traffic rules, modes, visual states, VR budget |
+| [Docs/SCENE_WIRING.md](Docs/SCENE_WIRING.md) | how the scenes are generated, which large assets live outside Git, tuning |
+| [Docs/CONTROLS.md](Docs/CONTROLS.md) | headset gestures, every desktop key, a desktop test plan |
+| [Docs/HEADSET_CHECKLIST.md](Docs/HEADSET_CHECKLIST.md) | what to verify on the Focus 3 |
+
+Builds: desktop game `Builds/Desktop/TrafficControlVR.exe` (full city); Focus 3 `Builds/Focus3/TrafficControlVR_Focus3.apk` (light city). Neither has run on a headset yet.
+
+The rest of this README documents the original rehearsal scene (`TrafficDemo.unity`), which is kept unchanged and still tested.
+
+---
+
 
 A Unity prototype in which an officer stands at the centre of one four-way junction and directs traffic with the official Belgian arm signals and a point-and-beckon hand gesture. It implements the organizer's six demo beats with a deterministic traffic model.
 

@@ -1,0 +1,96 @@
+%YAML 1.1
+%TAG !u! tag:unity3d.com,2011:
+--- !u!114 &11400000
+MonoBehaviour:
+  m_ObjectHideFlags: 0
+  m_CorrespondingSourceObject: {fileID: 0}
+  m_PrefabInstance: {fileID: 0}
+  m_PrefabAsset: {fileID: 0}
+  m_GameObject: {fileID: 0}
+  m_Enabled: 1
+  m_EditorHideFlags: 0
+  m_Script: {fileID: 11500000, guid: f1789e290d9f8434595031897fa68501, type: 3}
+  m_Name: RoadPoliceGame
+  m_EditorClassIdentifier: TrafficDemo.Runtime::TrafficDemo.GameConfig
+  seed: 2026
+  rules:
+    timedSeconds: 180
+    gridlockSeconds: 15
+    gridlockWarnSeconds: 8
+    queueWarnTail: 25
+    carPoints: 100
+    truckPoints: 150
+    easy:
+      spawnMin: 5
+      spawnMax: 7
+      truckShare: 0.05
+      distractedShare: 0
+    medium:
+      spawnMin: 3.5
+      spawnMax: 5
+      truckShare: 0.15
+      distractedShare: 0.08
+    hard:
+      spawnMin: 2.5
+      spawnMax: 3.5
+      truckShare: 0.25
+      distractedShare: 0.2
+    endlessIntervalPerMinute: 0.85
+    endlessMinInterval: 1.2
+    endlessTrucksPerMinute: 0.05
+    endlessMaxTrucks: 0.4
+    endlessDistractedPerMinute: 0.04
+    endlessMaxDistracted: 0.25
+  city:
+    spawnDistance: 90
+    boxHalf: 11
+    crosswalkWidth: 3.5
+    stopLineGap: 2.1
+    exitDistance: 95
+    laneOffset: 5.25
+    cruiseSpeed: 9
+    accel: 2
+    comfortDecel: 3
+    maxDecel: 6
+    reactionDelay: 0.8
+    minGap: 2
+    presenceRange: 30
+    maxYieldWait: 10
+    selectionTimeout: 6
+    reactionDelayMin: 0.4
+    reactionDelayMax: 0.9
+    courtesyEnabled: 0
+    distractedIgnoreCrossTraffic: 1
+    seed: 1
+  gestures:
+    holdTime: 0.35
+    rearmTime: 0.25
+    extendEnter: 0.75
+    extendStay: 0.65
+    verticalEnter: 0.88
+    verticalStay: 0.8
+    lateralEnter: 0.85
+    lateralStay: 0.75
+    lateralMaxY: 0.42
+    lateralStayMaxY: 0.55
+    nearHead: 0.28
+    staleAfter: 0.3
+    torsoStableTime: 0.6
+    torsoStableDeg: 8
+    axisSwitchDeg: 55
+    baselineMin: 0.25
+    baselineMax: 2
+    baselineMaxDy: 0.4
+    pointStableTime: 0.3
+    fingerLossGrace: 0.25
+    beckonToward: 0.1
+    beckonSweep: 0.15
+    beckonWindow: 0.7
+    whistleRadius: 0.12
+    whistleHold: 0.25
+    whistleRearm: 0.2
+    palmHold: 0.4
+    palmFingersUp: 0.6
+    palmMaxDy: 0.5
+    headYawFree: 65
+    asymmetricReach: 0.3

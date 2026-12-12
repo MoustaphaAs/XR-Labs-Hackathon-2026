@@ -28,9 +28,13 @@
 crashlytics-build.properties
 .utmp/
 # Large regenerable city data (source FBX is in FilesGameJam.zip; see README > City)
+# Binaries stay out; their .meta files are committed so GUIDs survive a regeneration (Docs/SCENE_WIRING.md).
 /Assets/TrafficDemo/City/City_1_Map_FBX.fbx
-/Assets/TrafficDemo/City/City_1_Map_FBX.fbx.meta
-/Assets/TrafficDemo/City/Textures/
-/Assets/TrafficDemo/City/Textures.meta
-/Assets/TrafficDemo/City/Generated/
-/Assets/TrafficDemo/City/Generated.meta
+/Assets/TrafficDemo/City/Textures/*
+!/Assets/TrafficDemo/City/Textures/*.meta
+/Assets/TrafficDemo/City/Generated/*
+!/Assets/TrafficDemo/City/Generated/*.meta
+# Supplied character models (FilesGameJam.zip / team drive); copy them in with Tools/README steps
+/Assets/TrafficDemo/Models/Officer/*.fbx
+
+__pycache__/
