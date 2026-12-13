@@ -29,6 +29,8 @@ namespace RoadIncidents
         static Color Mul(Color a,Color b)=>new Color(a.r*b.r,a.g*b.g,a.b*b.b,1);
         static Target Combine(Target t,DayLight d)=>new Target(Mul(t.Sky,d.Sky),Mul(t.Fog,d.Fog),Mul(t.Ambient,d.Light)*d.Ambient,Mul(t.Light,d.Light),t.Power*d.Power,t.Density);
         public Weather Current {get;private set;}
+        // TrafficControlVR integration: ambience level multiplier (lowered under result screens so the result sound stands out).
+        public float Duck=1f;
         public bool Paused {get;private set;}
         ParticleSystem particles;
         Material flakes;
@@ -131,8 +133,8 @@ namespace RoadIncidents
             if(sun){sun.color=Color.Lerp(sun.color,target.Light,t);sun.intensity=Mathf.Lerp(sun.intensity,target.Power,t);
                 if(dayAimed)sun.transform.rotation=Quaternion.Slerp(sun.transform.rotation,Quaternion.Euler(Day.Pitch,Day.Yaw,0),t);}
             if(view && view.clearFlags==CameraClearFlags.SolidColor)view.backgroundColor=Color.Lerp(view.backgroundColor,target.Sky,t);
-            Mix(street,streetBed?.24f:0,t);Mix(wind,Current==Weather.Snow?.29f:0,t);
-            Mix(showers,Current==Weather.Rain?.32f:0,t);
+            Mix(street,(streetBed?.24f:0)*Duck,t);Mix(wind,(Current==Weather.Snow?.29f:0)*Duck,t);
+            Mix(showers,(Current==Weather.Rain?.32f:0)*Duck,t);
         }
         void LateUpdate()
         {

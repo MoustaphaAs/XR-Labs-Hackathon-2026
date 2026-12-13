@@ -3,7 +3,8 @@ using UnityEngine;
 namespace TrafficDemo
 {
     // Floating countdown above a blocked emergency vehicle: icon, "EMERGENCY", seconds left and a ring that shrinks with the time left.
-    // Green 5-3 s, yellow 3-2 s, orange 2-1 s, flashing red 1-0 s. Driven by the vehicle's own BlockedClock (the HUD reads the same clock).
+    // Update 5: yellow 5-3 s, orange 3-1.5 s, red below 1.5 s (flashing in the last second), on a dark disc so the remaining seconds
+    // read in sun, fog and snow. Driven by the vehicle's own BlockedClock (the HUD reads the same clock); the 5 s rule is unchanged.
     public sealed class EmergencyBadge : MonoBehaviour
     {
         const int Segments = 48;
@@ -19,7 +20,11 @@ namespace TrafficDemo
             var t = new GameObject("text"); t.transform.SetParent(b.pivot, false);
             b.label = t.AddComponent<TextMesh>(); b.label.font = font; t.GetComponent<MeshRenderer>().sharedMaterial = font.material;
             b.label.fontSize = 64; b.label.characterSize = 0.035f; b.label.anchor = TextAnchor.MiddleCenter; b.label.alignment = TextAlignment.Center; b.label.richText = true;
-            b.track = Ring(b.pivot, line, new Color(0f, 0f, 0f, 0.55f), 0.11f); b.ring = Ring(b.pivot, line, Color.green, 0.075f);
+            var disc = GameObject.CreatePrimitive(PrimitiveType.Quad); Destroy(disc.GetComponent<Collider>()); disc.name = "backing";
+            disc.transform.SetParent(b.pivot, false); disc.transform.localPosition = new Vector3(0, 0, 0.01f); disc.transform.localScale = new Vector3(1.5f, 1.05f, 1f);
+            var dr = disc.GetComponent<Renderer>(); dr.material = new Material(line); dr.material.color = new Color(0.03f, 0.05f, 0.10f, 0.72f); dr.material.renderQueue = 2990;
+            dr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+            b.track = Ring(b.pivot, line, new Color(0f, 0f, 0f, 0.55f), 0.11f); b.ring = Ring(b.pivot, line, new Color(1f, 0.85f, 0.15f), 0.085f);
             go.SetActive(false); return b;
         }
 
@@ -30,12 +35,13 @@ namespace TrafficDemo
             lr.startColor = lr.endColor = c; lr.positionCount = 0; lr.alignment = LineAlignment.TransformZ; return lr;
         }
 
+        public static readonly Color Yellow = new Color(1f, 0.85f, 0.15f), Orange = new Color(1f, 0.55f, 0.1f), Red = new Color(1f, 0.15f, 0.12f);
         public static Color ColourFor(double remaining, float time)
         {
-            if (remaining > 3) return new Color(0.2f, 0.9f, 0.35f);
-            if (remaining > 2) return new Color(1f, 0.88f, 0.15f);
-            if (remaining > 1) return new Color(1f, 0.55f, 0.1f);
-            return Mathf.Repeat(time, 0.4f) < 0.2f ? new Color(1f, 0.12f, 0.1f) : new Color(0.45f, 0.03f, 0.03f);
+            if (remaining > 3) return Yellow;
+            if (remaining > 1.5) return Orange;
+            if (remaining > 1) return Red;
+            return Mathf.Repeat(time, 0.4f) < 0.2f ? Red : new Color(0.45f, 0.03f, 0.03f);
         }
 
         public void Show(Vector3 at, double blockedSeconds, double limit, Camera cam)
@@ -50,7 +56,7 @@ namespace TrafficDemo
             }
             Colour = ColourFor(Remaining, Time.unscaledTime);
             string hex = ColorUtility.ToHtmlStringRGB(Colour);
-            label.text = $"<color=#{hex}>+</color> {Loc.T("emergency_badge")}\n<size=96><color=#{hex}>{Remaining:0.0} s</color></size>";
+            label.text = $"<color=#{hex}>+</color> {Loc.T("emergency_badge")}\n<size=120><b><color=#{hex}>{Remaining:0.0} s</color></b></size>";
             label.color = Color.white;
             float frac = Mathf.Clamp01((float)(Remaining / limit)); int n = Mathf.Max(2, Mathf.CeilToInt(Segments * frac) + 1);
             Fill(track, Segments + 1, 1f); Fill(ring, n, frac);

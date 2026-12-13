@@ -603,7 +603,7 @@ namespace TrafficDemo
                 {
                     float stall = Session != null ? Session.StalledFor[i] : 0f;
                     string warn = Session != null && Session.HasLosses && stall >= Session.Rules.gridlockWarnSeconds ? $"\n! {Mathf.CeilToInt(Session.Rules.gridlockSeconds - stall)} s" : "";
-                    boards[i].text = $"{Loc.Road(a.ToString())}\n{(st == ApproachState.Stop ? "■ " + Loc.T("label_stop") : st == ApproachState.MayDrive ? "▲ " + Loc.T("label_go") : "◊ " + Loc.T("order_normal"))}" + (queued > 0 ? $"  ·  {queued}" : "") + warn;
+                    boards[i].text = $"{(st == ApproachState.Stop ? "■ " + Loc.T("label_stop") : st == ApproachState.MayDrive ? "▲ " + Loc.T("label_go") : "◊ " + Loc.T("order_normal"))}" + (queued > 0 ? $"  ·  {queued}" : "") + warn;
                     float pulse = warn != "" ? 0.55f + 0.45f * Mathf.Abs(Mathf.Sin(Time.time * 6f)) : 1f;
                     Color bc = !fullColour ? (st == ApproachState.Yield ? new Color(0.7f, 0.7f, 0.7f) : Color.white)
                              : st == ApproachState.Stop ? new Color(1f, 0.32f, 0.28f) : st == ApproachState.MayDrive ? new Color(0.35f, 1f, 0.45f) : new Color(1f, 0.92f, 0.70f);
@@ -611,7 +611,7 @@ namespace TrafficDemo
                 }
                 else
                 {
-                    boards[i].text = $"{a.ToString().ToUpper()}  {StateLabel(st)}" + (queued > 0 ? $"\n{queued} waiting" : "");
+                    boards[i].text = StateLabel(st) + (queued > 0 ? $"\n{queued} waiting" : "");   // Update 5: no compass names on the roadside boards
                     boards[i].color = st == ApproachState.Stop ? new Color(1f, 0.35f, 0.3f) : st == ApproachState.MayDrive ? new Color(0.4f, 1f, 0.4f) : Color.white;
                 }
                 Camera cam = spectatorCamera && spectatorCamera.enabled ? spectatorCamera : rigCamera;
@@ -656,7 +656,7 @@ namespace TrafficDemo
             cv.roof.sharedMaterial = fullColour ? Col(new Color(Mathf.Round(hue.r * 10f) / 10f, Mathf.Round(hue.g * 10f) / 10f, Mathf.Round(hue.b * 10f) / 10f), roof > 0.9f ? 0.6f : 0f)
                                                 : Mono(Mathf.Round(roof * 10f) / 10f, roof > 0.9f ? 0.6f : 0f);
             cv.roof.enabled = v.Phase == VehiclePhase.Approaching;
-            cv.label.text = Paused || icon == "" && text == "" ? "" : $"{icon} {text}".Trim() + $"\n<size=34>{v.Id}</size>"; // labels draw on top: hidden behind menus
+            cv.label.text = Paused || icon == "" && text == "" ? "" : $"{icon} {text}".Trim() + (showDiag ? $"\n<size=34>{v.Id}</size>" : "");   // ids (with their compass letter) only in F2 diagnostics // labels draw on top: hidden behind menus
             cv.label.richText = true;
             cv.label.color = fullColour && icon != "" ? Color.Lerp(hue, Color.white, 0.35f) : sel || released || v.Distracted ? Color.white : new Color(0.85f, 0.85f, 0.85f);
             if (cv.plate) { cv.plate.gameObject.SetActive(cv.label.text != ""); cv.plate.localScale = new Vector3(Mathf.Max(1.6f, 0.36f * Mathf.Max(text.Length + 2, v.Id.Length)), 1.05f, 1f); cv.plate.localPosition = new Vector3(0, -0.12f, 0.02f); }
@@ -743,18 +743,18 @@ namespace TrafficDemo
             // current lane order (centre)
             string order; Color oc;
             if (pol.Mode == PolicyMode.GeneralStop) { order = Loc.T("order_general_line") + "  —  " + GeneralStopStatus(); oc = Red; }
-            else if (pol.Mode == PolicyMode.Directional) { order = pol.StopAxis == Axis.NorthSouth ? "NORTH–SOUTH STOP   ·   EAST–WEST GO" : "EAST–WEST STOP   ·   NORTH–SOUTH GO"; oc = Amber; }
+            else if (pol.Mode == PolicyMode.Directional) { order = showDiag ? (pol.StopAxis == Axis.NorthSouth ? "NORTH–SOUTH STOP   ·   EAST–WEST GO" : "EAST–WEST STOP   ·   NORTH–SOUTH GO") : Loc.T("order_ns_stop"); oc = Amber; }
             else { order = "PRIORITY TO THE RIGHT"; oc = Grey; }
             var ob = new Rect(W * 0.5f - 330 * k, m, 660 * k, 84 * k); Fill(ob, Panel); Fill(new Rect(ob.x, ob.yMax - 4 * k, ob.width, 4 * k), oc);
             GUI.Label(new Rect(ob.x, ob.y + 4 * k, ob.width, 46 * k), $"<color={Hex(oc)}>{order}</color>", sBig);
             string rel = pol.ReleasedVehicle != null ? $"   ·   released: <color={Hex(Cyan)}>{pol.ReleasedVehicle}</color>" : c.SelectedId != null ? $"   ·   selected: <color={C("#ffe14d")}>{c.SelectedId}</color>" : "";
-            GUI.Label(new Rect(ob.x, ob.y + 50 * k, ob.width, 24 * k), $"<color={C("#b9c4d0")}>last order: {c.LastOrder}  [{c.LastOrderSource}]{rel}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+            if (showDiag) GUI.Label(new Rect(ob.x, ob.y + 50 * k, ob.width, 24 * k), $"<color={C("#b9c4d0")}>last order: {c.LastOrder}  [{c.LastOrderSource}]{rel}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
 
             // lane chips (compass)
             float cs = 64 * k; var cb = new Rect(W - m - cs * 3 - 20 * k, m, cs * 3 + 20 * k, cs * 3 + 52 * k); Fill(cb, Panel);
             Vector2 ctr = new Vector2(cb.x + cb.width / 2, cb.y + 10 * k + cs * 1.5f);
             Fill(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), new Color(1, 1, 1, 0.06f));
-            GUI.Label(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), $"<color={C("#8fa3b8")}>{(g.BodyAxis == Axis.NorthSouth ? "faces\nN/S" : "faces\nE/W")}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
+            GUI.Label(new Rect(ctr.x - cs * 0.5f, ctr.y - cs * 0.5f, cs, cs), $"<color={C("#8fa3b8")}>{(!showDiag ? "" : g.BodyAxis == Axis.NorthSouth ? "faces\nN/S" : "faces\nE/W")}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
             Vector2[] off = { new Vector2(0, -1), new Vector2(1, 0), new Vector2(0, 1), new Vector2(-1, 0) };
             for (int i = 0; i < 4; i++)
             {
@@ -763,7 +763,7 @@ namespace TrafficDemo
                 var r = new Rect(ctr.x + off[i].x * cs - cs * 0.5f + 2 * k, ctr.y + off[i].y * cs - cs * 0.5f + 2 * k, cs - 4 * k, cs - 4 * k);
                 Fill(r, col);
                 int q = Sim.Vehicles.Count(v => v.From == a && v.Phase == VehiclePhase.Approaching);
-                GUI.Label(r, $"{a.ToString()[0]}\n<size={Mathf.RoundToInt(11 * k)}>{(st == ApproachState.Stop ? "STOP" : st == ApproachState.MayDrive ? "GO" : "YIELD")} · {q}</size>", sChip);
+                GUI.Label(r, $"{(showDiag ? a.ToString()[0].ToString() : "")}\n<size={Mathf.RoundToInt(11 * k)}>{(st == ApproachState.Stop ? "STOP" : st == ApproachState.MayDrive ? "GO" : "YIELD")} · {q}</size>", sChip);
             }
             int passed = Sim.Events.Count(e => e.Kind == "clear");
             GUI.Label(new Rect(cb.x + 10 * k, cb.yMax - 36 * k, cb.width - 20 * k, 30 * k), $"<color={C("#b9c4d0")}>cars through: {passed}   on screen: {Sim.Vehicles.Count}</color>", new GUIStyle(sSmall) { alignment = TextAnchor.MiddleCenter });
@@ -774,7 +774,7 @@ namespace TrafficDemo
             string torso = g.TorsoSrc == TorsoSource.Held ? $"held {Sim.Time - g.TorsoHeldSince:0.0}s" : g.TorsoSrc.ToString();
             GUI.Label(new Rect(sb.x + 14 * k, sb.y + 8 * k, sb.width - 28 * k, sb.height - 12 * k),
                 $"<b>OFFICER</b>   pose: <b>{g.RawPose}</b>\n" +
-                $"body {g.BodyYaw:0}° ({(g.BodyAxis == Axis.NorthSouth ? "N/S" : "E/W")}, {torso})   pointing: {(string.IsNullOrEmpty(g.PointCandidate) ? "-" : g.PointCandidate)}\n" +
+                $"body {g.BodyYaw:0}° ({(showDiag ? (g.BodyAxis == Axis.NorthSouth ? "N/S, " : "E/W, ") : "")}{torso})   pointing: {(string.IsNullOrEmpty(g.PointCandidate) ? "-" : g.PointCandidate)}\n" +
                 $"{Dot(g.HeadValid, "head")}   {Dot(g.LeftTrackerValid, "tracker L")}   {Dot(g.RightTrackerValid, "tracker R")}\n" +
                 $"{Dot(g.LeftJointsValid, "fingers L")} ({g.FingerPoseL})   {Dot(g.RightJointsValid, "fingers R")} ({g.FingerPoseR})" +
                 (Live != null && Live.CalibrationRunning ? $"\n<color={Hex(Amber)}>{Live.CalibrationPrompt}</color>" : ""), sBody);

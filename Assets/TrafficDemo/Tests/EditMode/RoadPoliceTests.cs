@@ -330,6 +330,13 @@ namespace TrafficDemo.Tests
             for (int i = 0; i < 3; i++) tut.OnOrder(Order.Of(OrderKind.Beckon, "t"), true);
             Assert.AreEqual(TutorialController.Lesson.PalmStop, tut.Current); Assert.AreEqual(4, tut.LessonNumber);
             for (int i = 0; i < 3; i++) tut.OnOrder(Order.Of(OrderKind.PalmStop, "t"), true);
+            // Update 5 (supersedes "complete after lesson 4"): two guided lessons follow, one success each
+            Assert.IsFalse(tut.Complete); Assert.AreEqual(TutorialController.Lesson.DistractedGuided, tut.Current); Assert.AreEqual(5, tut.LessonNumber);
+            tut.OnOrder(Order.Of(OrderKind.Whistle, "t"), true); Assert.AreEqual(0, tut.Reps, "a whistle with no distracted driver in play does not count");
+            tut.TargetActive = true; tut.OnOrder(Order.Of(OrderKind.Whistle, "t"), true);
+            Assert.AreEqual(TutorialController.Lesson.AmbulanceGuided, tut.Current); Assert.AreEqual(6, tut.LessonNumber);
+            tut.OnOrder(Order.Of(OrderKind.GeneralStop, "t"), true); Assert.IsFalse(tut.Complete, "the ambulance lesson ends only when it has passed");
+            tut.ObjectiveReached();
             Assert.IsTrue(tut.Complete);
         }
 
@@ -355,7 +362,10 @@ namespace TrafficDemo.Tests
                 Loc.Current = Loc.Lang.NL; Assert.AreEqual("Handleiding", Loc.T("menu_tutorial"));
                 Loc.Current = Loc.Lang.EN; Assert.AreEqual("Tutorial", Loc.T("menu_tutorial"));
                 Assert.Greater(changed, 0);
-                Assert.AreEqual("VOIE NORD BLOQUÉE - 4 s", WithLang(Loc.Lang.FR, () => Loc.T("warn_gridlock", Loc.Road("North"), 4)));
+                // Update 5 supersedes the compass wording: roads are named relative to where the officer looks
+                var keepYaw = Loc.ViewerYaw; Loc.ViewerYaw = () => 0f;
+                try { Assert.AreEqual("VOIE BLOQUÉE DEVANT VOUS - 4 s", WithLang(Loc.Lang.FR, () => Loc.T("warn_gridlock", Loc.Road("North"), 4))); }
+                finally { Loc.ViewerYaw = keepYaw; }
             }
             finally { Loc.Changed -= h; Loc.Current = keep; }
         }

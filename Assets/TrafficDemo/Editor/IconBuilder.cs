@@ -267,6 +267,12 @@ namespace TrafficDemo.EditorTools
                 c.Poly(White, V(0.28f, 0.80f), V(0.72f, 0.80f), V(0.5f, 0.5f)); c.Poly(White, V(0.28f, 0.20f), V(0.72f, 0.20f), V(0.5f, 0.5f));
                 c.Poly(Sun, V(0.36f, 0.22f), V(0.64f, 0.22f), V(0.5f, 0.36f));
             },
+            ["i_whistle"] = c =>
+            {   // Update 5: police whistle (round chamber, mouthpiece, sound lines) for the guided distracted-driver lesson
+                c.Circle(0.40f, 0.40f, 0.24f, White); c.Circle(0.40f, 0.40f, 0.09f, Dark);
+                c.Box(0.40f, 0.48f, 0.88f, 0.64f, 0.04f, White); c.Box(0.30f, 0.56f, 0.46f, 0.66f, 0.02f, White);
+                c.Line(0.70f, 0.78f, 0.80f, 0.92f, 0.045f, Sun); c.Line(0.82f, 0.74f, 0.96f, 0.82f, 0.045f, Sun); c.Line(0.58f, 0.80f, 0.60f, 0.95f, 0.045f, Sun);
+            },
             ["h_score"] = c => Star(c, 0.5f, 0.48f, 0.4f, Sun),
         };
 

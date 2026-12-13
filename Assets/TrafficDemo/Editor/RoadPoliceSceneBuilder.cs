@@ -162,6 +162,12 @@ namespace TrafficDemo.EditorTools
             director.weather = fx; director.incidents = inc;
             director.whistleClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Whistle.wav");
             director.wastedClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Wasted.wav");
+            // Update 5: original generated result / tutorial sounds (Tools: make_sfx.py)
+            director.gameOverClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/GameOver.wav");
+            director.victoryClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/Victory.wav");
+            director.repClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/TutorialRep.wav");
+            director.lessonClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/LessonComplete.wav");
+            director.tickClip = AssetDatabase.LoadAssetAtPath<AudioClip>(Root + "/Audio/CountdownTick.wav");
             // ---- Update 4: icon UI, ground mist for the Fog weather ----
             director.icons = IconBuilder.Build();
             var mistMat = AssetAt(MonoDir + "/Mist.mat", () => new Material(Shader.Find("TrafficDemo/Mist")));

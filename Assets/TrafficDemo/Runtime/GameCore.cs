@@ -305,11 +305,17 @@ namespace TrafficDemo
     // Four lessons, three independent repetitions each. Lesson 4 has two exercises: point + beckon, then palm stop.
     public sealed class TutorialController
     {
-        public enum Lesson { Whistle, VerticalStop, Horizontal, PointBeckon, PalmStop, Done }
+        public enum Lesson { Whistle, VerticalStop, Horizontal, PointBeckon, PalmStop, DistractedGuided, AmbulanceGuided, Done }
         public const int RepsNeeded = 3;
+        public const int LessonCount = 6;
+        // guided exercises (Update 5): one success each, shown with on-screen guidance arrows
+        public static int RepsNeededFor(Lesson l) => l == Lesson.DistractedGuided || l == Lesson.AmbulanceGuided ? 1 : RepsNeeded;
+        public int RepsNeededNow => RepsNeededFor(Current);
+        public bool Guided => Current == Lesson.DistractedGuided || Current == Lesson.AmbulanceGuided;
+        public bool TargetActive { get; set; }   // set by the director: the guided target (distracted car / ambulance) is in play
         public Lesson Current { get; private set; } = Lesson.Whistle;
         public int Reps { get; private set; }
-        public int LessonNumber => Current == Lesson.PalmStop ? 4 : Mathf.Min(4, (int)Current + 1);
+        public int LessonNumber => Current == Lesson.PalmStop ? 4 : Current == Lesson.DistractedGuided ? 5 : Current >= Lesson.AmbulanceGuided ? 6 : (int)Current + 1;
         public bool Complete => Current == Lesson.Done;
         public int Stage { get; private set; }   // lesson 3: 0 give order, 1 lower arms (persistence), 2 quarter turn
         double neutralSince = -1;
@@ -323,6 +329,8 @@ namespace TrafficDemo
             Lesson.Horizontal => Stage == 0 ? "tut_horizontal" : Stage == 1 ? "tut_persist" : "tut_turn",
             Lesson.PointBeckon => "tut_beckon",
             Lesson.PalmStop => "tut_palm",
+            Lesson.DistractedGuided => "tut_guided_distracted",
+            Lesson.AmbulanceGuided => "tut_guided_ambulance",
             _ => "tut_done"
         };
 
@@ -338,7 +346,7 @@ namespace TrafficDemo
         void Rep()
         {
             Reps++; Stage = 0; neutralSince = -1; RepDone?.Invoke(Current, Reps);
-            if (Reps >= RepsNeeded) Advance();
+            if (Reps >= RepsNeededFor(Current)) Advance();
         }
 
         public void OnOrder(Order o, bool accepted)
@@ -355,8 +363,12 @@ namespace TrafficDemo
                     break;
                 case Lesson.PointBeckon: if (o.Kind == OrderKind.Beckon) Rep(); break;
                 case Lesson.PalmStop: if (o.Kind == OrderKind.PalmStop) Rep(); break;
+                case Lesson.DistractedGuided: if (o.Kind == OrderKind.Whistle && TargetActive) Rep(); break;   // whistle at the distracted driver
             }
         }
+
+        // Guided ambulance exercise: the director reports when the ambulance has safely passed the junction.
+        public void ObjectiveReached() { if (Current == Lesson.AmbulanceGuided) Rep(); }
 
         // Lesson 3 persistence: after the order, arms down for a moment while the order stays in force.
         public void Tick(GestureRecognizer g, TrafficController c, double t)
@@ -383,7 +395,21 @@ namespace TrafficDemo
         public static string T(string key, params object[] args) { try { return string.Format(T(key), args); } catch (FormatException) { return T(key); } }
         public static bool Has(string key) => Table.ContainsKey(key);
         public static IEnumerable<string> Keys => Table.Keys;
-        public static string Road(string approach) => T("road_" + approach.ToLowerInvariant());
+        // Player-facing road names are relative to where the officer looks (ahead / behind / left / right): no compass words on screen.
+        // The simulation, routing and logs keep North / East / South / West.
+        public static Func<float> ViewerYaw;
+        public static string Road(string approach) => Road(approach, true);
+        public static string Road(string approach, bool upper)
+        {
+            if (!Enum.TryParse(approach, true, out Approach a)) return "";
+            string k = RelativeKey(a, ViewerYaw != null ? ViewerYaw() : 0f);
+            var w = T(k); return upper ? w.ToUpperInvariant() : w;
+        }
+        public static string RelativeKey(Approach a, float viewerYaw)
+        {
+            float d = Mathf.DeltaAngle(viewerYaw, Compass.YawOf(Compass.FromDir(a)));
+            return Mathf.Abs(d) <= 45f ? "road_ahead" : Mathf.Abs(d) >= 135f ? "road_behind" : d > 0 ? "road_right" : "road_left";
+        }
         public static RI.Language Kit => current == Lang.FR ? RI.Language.French : current == Lang.NL ? RI.Language.Dutch : RI.Language.English;
 
         static readonly Dictionary<string, string[]> Table = new Dictionary<string, string[]>
@@ -433,15 +459,19 @@ namespace TrafficDemo
             ["hud_order"] = new[] { "ORDER", "ORDRE", "BEVEL" },
             ["order_normal"] = new[] { "PRIORITY TO THE RIGHT", "PRIORITÉ À DROITE", "VOORRANG VAN RECHTS" },
             ["order_general"] = new[] { "GENERAL STOP - ALL ROADS", "ARRÊT GÉNÉRAL - TOUTES LES VOIES", "ALGEMENE STOP - ALLE WEGEN" },
-            ["order_ns_stop"] = new[] { "NORTH-SOUTH STOP  ·  EAST-WEST GO", "NORD-SUD ARRÊT  ·  EST-OUEST PASSE", "NOORD-ZUID STOP  ·  OOST-WEST RIJDT" },
-            ["order_ew_stop"] = new[] { "EAST-WEST STOP  ·  NORTH-SOUTH GO", "EST-OUEST ARRÊT  ·  NORD-SUD PASSE", "OOST-WEST STOP  ·  NOORD-ZUID RIJDT" },
+            ["order_ns_stop"] = new[] { "FRONT AND BACK STOP  ·  SIDES GO", "DEVANT ET DERRIÈRE ARRÊT  ·  CÔTÉS PASSENT", "VOOR EN ACHTER STOP  ·  ZIJKANTEN RIJDEN" },
+            ["order_ew_stop"] = new[] { "FRONT AND BACK STOP  ·  SIDES GO", "DEVANT ET DERRIÈRE ARRÊT  ·  CÔTÉS PASSENT", "VOOR EN ACHTER STOP  ·  ZIJKANTEN RIJDEN" },
+            ["road_ahead"] = new[] { "ahead", "devant vous", "voor je" },
+            ["road_behind"] = new[] { "behind you", "derrière vous", "achter je" },
+            ["road_left"] = new[] { "on your left", "à gauche", "links" },
+            ["road_right"] = new[] { "on your right", "à droite", "rechts" },
             ["mode_tutorial"] = new[] { "TUTORIAL", "TUTORIEL", "HANDLEIDING" },
             ["mode_endless"] = new[] { "ENDLESS", "INFINI", "EINDELOOS" },
             ["mode_timed"] = new[] { "TIMER", "CHRONO", "TIJD" },
             ["mode_demo"] = new[] { "SPONSOR DEMO", "DÉMO SPONSOR", "SPONSORDEMO" },
             ["mode_menu"] = new[] { "MENU", "MENU", "MENU" },
-            ["warn_gridlock"] = new[] { "{0} ROAD BLOCKED - {1} s", "VOIE {0} BLOQUÉE - {1} s", "WEG {0} GEBLOKKEERD - {1} s" },
-            ["warn_queue"] = new[] { "{0} QUEUE REACHING THE EDGE", "FILE {0} PRESQUE AU BORD", "FILE {0} BIJNA AAN DE RAND" },
+            ["warn_gridlock"] = new[] { "ROAD BLOCKED {0} - {1} s", "VOIE BLOQUÉE {0} - {1} s", "WEG GEBLOKKEERD {0} - {1} s" },
+            ["warn_queue"] = new[] { "QUEUE {0} REACHING THE EDGE", "FILE {0} PRESQUE AU BORD", "FILE {0} BIJNA AAN DE RAND" },
             ["label_stop"] = new[] { "STOP", "STOP", "STOP" },
             ["label_go"] = new[] { "GO", "PASSE", "RIJ" },
             ["label_selected"] = new[] { "SELECTED", "CHOISI", "GEKOZEN" },
@@ -449,10 +479,6 @@ namespace TrafficDemo
             ["label_distracted"] = new[] { "DISTRACTED", "DISTRAIT", "AFGELEID" },
             ["label_clearing"] = new[] { "CLEARING", "DÉGAGE", "RIJDT DOOR" },
             ["label_held"] = new[] { "HELD", "ARRÊTÉ", "TEGENGEHOUDEN" },
-            ["road_north"] = new[] { "NORTH", "NORD", "NOORD" },
-            ["road_east"] = new[] { "EAST", "EST", "OOST" },
-            ["road_south"] = new[] { "SOUTH", "SUD", "ZUID" },
-            ["road_west"] = new[] { "WEST", "OUEST", "WEST" },
             // results
             ["res_victory"] = new[] { "SHIFT COMPLETE", "SERVICE TERMINÉ", "DIENST VOLTOOID" },
             ["res_gameover"] = new[] { "GAME OVER", "PARTIE TERMINÉE", "SPEL VOORBIJ" },
@@ -460,10 +486,10 @@ namespace TrafficDemo
             ["res_stats"] = new[] { "{0} vehicles cleared  ·  {1} trucks  ·  {2:0} s", "{0} véhicules passés  ·  {1} camions  ·  {2:0} s", "{0} voertuigen door  ·  {1} vrachtwagens  ·  {2:0} s" },
             ["end_collision"] = new[] { "Collision: {0}", "Collision : {0}", "Botsing: {0}" },
             ["end_spawn"] = new[] { "The {0} queue reached the edge of the city", "La file {0} a atteint le bord de la ville", "De file {0} bereikte de rand van de stad" },
-            ["end_gridlock"] = new[] { "The {0} road stood still for 15 seconds", "La voie {0} est restée bloquée 15 secondes", "Weg {0} stond 15 seconden stil" },
+            ["end_gridlock"] = new[] { "The road {0} stood still for 15 seconds", "La voie {0} est restée bloquée 15 secondes", "De weg {0} stond 15 seconden stil" },
             ["end_distracted"] = new[] { "Collision: {0}", "Collision : {0}", "Botsing: {0}" },
             ["end_early_release"] = new[] { "Collision: {0}", "Collision : {0}", "Botsing: {0}" },
-            ["end_emergency"] = new[] { "Ambulance stopped on the {0} road", "Ambulance arrêtée sur la voie {0}", "Ambulance stil op weg {0}" },
+            ["end_emergency"] = new[] { "Ambulance stopped on the road {0}", "Ambulance arrêtée sur la voie {0}", "Ambulance stil op de weg {0}" },
             ["res_elapsed"] = new[] { "After {0:0.0} s", "Après {0:0.0} s", "Na {0:0.0} s" },
             ["res_vehicles"] = new[] { "Vehicles: {0}", "Véhicules : {0}", "Voertuigen: {0}" },
             ["res_weather"] = new[] { "Weather: {0}", "Météo : {0}", "Weer: {0}" },
@@ -510,13 +536,13 @@ namespace TrafficDemo
             ["hc_two"] = new[] { "Extend TWO fingers", "Tendez DEUX doigts", "Strek TWEE vingers" },
             ["hc_done"] = new[] { "Hand poses recognised", "Positions des mains reconnues", "Handhoudingen herkend" },
             ["mode_training"] = new[] { "INCIDENT TRAINING", "ENTRAÎNEMENT", "INCIDENTTRAINING" },
-            ["warn_emergency"] = new[] { "AMBULANCE APPROACHING FROM {0}", "AMBULANCE ARRIVE DU {0}", "AMBULANCE NADERT UIT {0}" },
+            ["warn_emergency"] = new[] { "AMBULANCE APPROACHING {0}", "AMBULANCE EN APPROCHE {0}", "AMBULANCE NADERT {0}" },
             ["warn_emergency_blocked"] = new[] { "AMBULANCE BLOCKED {1} s  ·  {2} s LEFT", "AMBULANCE BLOQUÉE {1} s  ·  ENCORE {2} s", "AMBULANCE GEBLOKKEERD {1} s  ·  NOG {2} s" },
-            ["warn_distracted"] = new[] { "DISTRACTED DRIVER FROM {0}: WHISTLE!", "CONDUCTEUR DISTRAIT DU {0} : SIFFLEZ !", "AFGELEIDE BESTUURDER UIT {0}: FLUIT!" },
+            ["warn_distracted"] = new[] { "DISTRACTED DRIVER {0}: WHISTLE!", "CONDUCTEUR DISTRAIT {0} : SIFFLEZ !", "AFGELEIDE BESTUURDER {0}: FLUIT!" },
             ["label_emergency"] = new[] { "AMBULANCE", "AMBULANCE", "AMBULANCE" },
             ["end_time"] = new[] { "180 seconds without an accident", "180 secondes sans accident", "180 seconden zonder ongeval" },
             // tutorial
-            ["tut_lesson"] = new[] { "LESSON {0}/4", "LEÇON {0}/4", "LES {0}/4" },
+            ["tut_lesson"] = new[] { "LESSON {0}/6", "LEÇON {0}/6", "LES {0}/6" },
             ["tut_whistle"] = new[] { "Whistle: bring a hand to your mouth to wake a distracted driver", "Sifflet : portez une main à la bouche pour réveiller un conducteur distrait", "Fluitje: breng een hand naar je mond om een afgeleide chauffeur te wekken" },
             ["tut_vertical"] = new[] { "Raise one arm straight up: every road stops", "Levez un bras bien droit : toutes les voies s'arrêtent", "Steek één arm recht omhoog: alle wegen stoppen" },
             ["tut_horizontal"] = new[] { "Stretch your arms sideways: roads facing your chest and back stop", "Tendez les bras sur les côtés : les voies face à votre poitrine et votre dos s'arrêtent", "Strek je armen opzij: wegen voor je borst en rug stoppen" },
@@ -525,7 +551,10 @@ namespace TrafficDemo
             ["tut_beckon"] = new[] { "Point at a waiting car, then wave it toward you with an open hand", "Pointez une voiture à l'arrêt, puis faites-lui signe d'avancer main ouverte", "Wijs een wachtende auto aan en wenk hem met open hand" },
             ["tut_palm"] = new[] { "Show your palm to one approaching car, fingers up, arm out", "Montrez votre paume à une voiture qui arrive, doigts levés, bras tendu", "Toon je handpalm aan één naderende auto, vingers omhoog, arm gestrekt" },
             ["tut_done"] = new[] { "Tutorial complete. Well done, officer!", "Tutoriel terminé. Bravo, agent !", "Handleiding klaar. Goed gedaan, agent!" },
-            ["tut_reps"] = new[] { "{0}/3", "{0}/3", "{0}/3" },
+            ["tut_reps"] = new[] { "{0}/{1}", "{0}/{1}", "{0}/{1}" },
+            ["tut_guided_distracted"] = new[] { "Bring your hand to your mouth to whistle.", "Portez la main à la bouche pour siffler.", "Breng je hand naar je mond om te fluiten." },
+            ["tut_guided_ambulance"] = new[] { "Stop the other vehicles and give the ambulance priority.", "Arrêtez les autres véhicules et laissez passer l'ambulance.", "Stop de andere voertuigen en geef de ambulance voorrang." },
+            ["timer_label"] = new[] { "TIME LEFT", "TEMPS RESTANT", "RESTERENDE TIJD" },
             ["tut_watch"] = new[] { "Watch the ghost officer, then copy", "Observez l'agent fantôme, puis imitez", "Kijk naar de spookagent en doe na" },
             // calibration / input
             ["cal_title"] = new[] { "CALIBRATION", "CALIBRAGE", "KALIBRATIE" },
@@ -536,7 +565,7 @@ namespace TrafficDemo
             ["cal_s5"] = new[] { "Step 5/8 · Open and close both hands a few times.", "Étape 5/8 · Ouvrez et fermez les deux mains plusieurs fois.", "Stap 5/8 · Open en sluit beide handen een paar keer." },
             ["cal_s6"] = new[] { "Step 6/8 · Stretch both arms out sideways at shoulder height.", "Étape 6/8 · Tendez les deux bras sur les côtés à hauteur d'épaule.", "Stap 6/8 · Strek beide armen zijwaarts op schouderhoogte." },
             ["cal_s7"] = new[] { "Step 7/8 · Lower both arms naturally.", "Étape 7/8 · Baissez les deux bras naturellement.", "Stap 7/8 · Laat beide armen rustig zakken." },
-            ["cal_s8"] = new[] { "Step 8/8 · Stand straight, face the NORTH road and look ahead.", "Étape 8/8 · Tenez-vous droit, face à la route NORD, regard droit devant.", "Stap 8/8 · Sta rechtop, kijk naar de NOORDweg en kijk recht vooruit." },
+            ["cal_s8"] = new[] { "Step 8/8 · Stand straight, face one road and look straight ahead.", "Étape 8/8 · Tenez-vous droit, face à une route, regard droit devant.", "Stap 8/8 · Sta rechtop, kijk naar één weg en kijk recht vooruit." },
             ["cal_done"] = new[] { "Calibration complete.", "Calibrage terminé.", "Kalibratie voltooid." },
             ["cal_headset"] = new[] { "Headset", "Casque", "Headset" },
             ["cal_trackers"] = new[] { "Trackers: {0}", "Trackers : {0}", "Trackers: {0}" },

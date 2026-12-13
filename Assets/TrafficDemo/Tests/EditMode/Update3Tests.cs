@@ -263,11 +263,12 @@ namespace TrafficDemo.Tests
         }
 
         // ---------------- 6. countdown colours ----------------
-        [Test] public void EmergencyBadge_Colours_GreenYellowOrangeFlashingRed()
+        // Update 5 supersedes the Update 3 scheme (green / yellow / orange / red): it now starts yellow, then orange, then red.
+        [Test] public void EmergencyBadge_Colours_YellowOrangeRedFlashing()
         {
-            Assert.AreEqual(new Color(0.2f, 0.9f, 0.35f), EmergencyBadge.ColourFor(4.2, 0));
-            Assert.AreEqual(new Color(1f, 0.88f, 0.15f), EmergencyBadge.ColourFor(2.5, 0));
-            Assert.AreEqual(new Color(1f, 0.55f, 0.1f), EmergencyBadge.ColourFor(1.5, 0));
+            Assert.AreEqual(EmergencyBadge.Yellow, EmergencyBadge.ColourFor(4.2, 0));
+            Assert.AreEqual(EmergencyBadge.Orange, EmergencyBadge.ColourFor(2.5, 0));
+            Assert.AreEqual(EmergencyBadge.Red, EmergencyBadge.ColourFor(1.2, 0));
             Assert.AreNotEqual(EmergencyBadge.ColourFor(0.5, 0.1f), EmergencyBadge.ColourFor(0.5, 0.3f), "flashing in the last second");
         }
 

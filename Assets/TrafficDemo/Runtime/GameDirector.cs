@@ -27,6 +27,19 @@ namespace TrafficDemo
         public UiIcons icons;                  // flags, weather, shift, mode and action icons (XR Labs > Road Police > Build UI Icons)
         public GroundMist mist;                // low-lying mist around the junction, on in Fog
         public DayTime CurrentDay { get; private set; } = DayTime.Midday;
+        [Header("Update 5: result and tutorial sounds")]
+        public AudioClip gameOverClip, victoryClip, repClip, lessonClip, tickClip;
+        [Range(0f, 1f)] public float gameOverVolume = 1f, victoryVolume = 0.9f, repVolume = 0.45f, lessonVolume = 0.7f, tickVolume = 0.6f;
+        [Range(0f, 1f)] public float resultAmbienceLevel = 0.3f;   // street, rain and wind level under result screens
+        public int GameOverSoundsPlayed { get; private set; }
+        public int VictorySoundsPlayed { get; private set; }
+        public int RepSoundsPlayed { get; private set; }
+        public int LessonSoundsPlayed { get; private set; }
+        public int TicksPlayed { get; private set; }
+        public TimerDisplay Timer { get; private set; }
+        public TutorialGuide Guide { get; private set; }
+        public Vehicle GuidedTarget { get; private set; }     // guided tutorial lessons: the distracted car / ambulance to find
+        bool resultSoundDone; int lastTickSecond = -1; double guidedStopAt = -1;
         Func<Texture> Ic(string name) { var t = icons ? icons.Get(name) : null; return () => t; }
 
         public GameSession Session { get; } = new GameSession();
@@ -76,8 +89,8 @@ namespace TrafficDemo
             foreach (var p in new[] { menu, hud }) if (p) { p.font = font; p.mono = (v, e) => runner.Mono(Mathf.Round(v * 50f) / 50f, e); p.colour = c => runner.Col(c, 1f); p.iconMaterial = lineMaterial; }
             if (cursorL) cursorL.Init(lineMaterial, runner.Mono(1f, 1f)); if (cursorR) cursorR.Init(lineMaterial, runner.Mono(1f, 1f));
             runner.OrderProcessed += OnOrder;
-            Session.Ended += _ => { runner.Paused = true; if (Session.EndKey == "end_inaction") wastedRoutine = StartCoroutine(InactionSequence()); else ShowPage("results"); };
-            Tutorial.RepDone += (l, n) => { tutorialNormalAt = runner.Sim.Time + (l == TutorialController.Lesson.PalmStop ? 3.0 : 2.0); };
+            Session.Ended += _ => { runner.Paused = true; PlayResultSound(Session.Won, Session.EndKey == "end_inaction"); if (Session.EndKey == "end_inaction") wastedRoutine = StartCoroutine(InactionSequence()); else ShowPage("results"); };
+            Tutorial.RepDone += (l, n) => { tutorialNormalAt = runner.Sim.Time + (l == TutorialController.Lesson.PalmStop ? 3.0 : 2.0); PlayTutorialSound(l, n); };
             Tutorial.LessonStarted += l => StageLesson(l);
             Loc.Changed += () => { ShowPage(Page); RefreshHud(true); };
             if (ghost) ghost.gameObject.SetActive(false);
@@ -86,7 +99,11 @@ namespace TrafficDemo
             RI.ImpactBlocks.KeepClearOf = runner.rigCamera ? runner.rigCamera.transform : null; RI.ImpactBlocks.KeepClearRadius = 4f; // crash pieces stay 4 m from the player
             // 2D effects source on the head (whistle, defeat sting): audible over rain, traffic and sirens
             sfx = (runner.rigCamera ? runner.rigCamera.gameObject : gameObject).AddComponent<AudioSource>(); sfx.playOnAwake = false; sfx.spatialBlend = 0f; sfx.priority = 0;
+            sfx.ignoreListenerPause = true;   // result sounds also play while the game is paused / timeScale 0
             trainingBadge = EmergencyBadge.Create(font, lineMaterial);
+            Timer = TimerDisplay.Create(font, lineMaterial, icons ? icons.Get("m_timer") : null, LayerFP);
+            Guide = TutorialGuide.Create(font, lineMaterial, LayerFP);
+            Loc.ViewerYaw = HeadYaw;   // road names on screen are relative to where the officer looks
             if (runner.spectatorCamera) runner.spectatorCamera.gameObject.AddComponent<FogScale>().scale = 0.6f; // jury view sees a little further in fog
             if (incidents) { incidents.tickInUpdate = false; incidents.showWorldBoard = false; incidents.Finished += OnIncidentFinished; } // subscribed exactly once
             int saved = 0; try { saved = PlayerPrefs.GetInt("roadpolice.weather", 0); } catch { }
@@ -96,6 +113,7 @@ namespace TrafficDemo
         void OnDestroy()
         {
             if (runner) { runner.OrderProcessed -= OnOrder; runner.SimStepped -= OnSimStep; }
+            if (Loc.ViewerYaw == (Func<float>)HeadYaw) Loc.ViewerYaw = null;
             if (incidents) incidents.Finished -= OnIncidentFinished;
         }
 
@@ -232,6 +250,24 @@ namespace TrafficDemo
             lastWhistleAt = Time.unscaledTimeAsDouble; sfx.PlayOneShot(whistleClip, Mathf.Clamp01(whistleVolume)); WhistlesPlayed++; return true;
         }
 
+        // ---------------- Update 5: result and tutorial sounds (one per event; reset with every new run) ----------------
+        bool PlaySfx(AudioClip c, float v) { if (!sfx || !c) return false; sfx.PlayOneShot(c, Mathf.Clamp01(v)); return true; }
+        void PlayResultSound(bool won, bool inaction)
+        {
+            if (resultSoundDone) return; resultSoundDone = true;
+            if (won) { if (PlaySfx(victoryClip, victoryVolume)) VictorySoundsPlayed++; }
+            else if (inaction) GameOverSoundsPlayed++;   // the WASTED sequence plays its own impact and defeat sting, in time with its fade
+            else if (PlaySfx(gameOverClip, gameOverVolume)) GameOverSoundsPlayed++;
+        }
+        void PlayTutorialSound(TutorialController.Lesson l, int reps)
+        {
+            bool lessonDone = reps >= TutorialController.RepsNeededFor(l);
+            if (lessonDone && l == TutorialController.Lesson.AmbulanceGuided) { if (!resultSoundDone) { resultSoundDone = true; if (PlaySfx(victoryClip, victoryVolume)) VictorySoundsPlayed++; } }
+            else if (lessonDone) { if (PlaySfx(lessonClip, lessonVolume)) LessonSoundsPlayed++; }
+            else if (PlaySfx(repClip, repVolume)) RepSoundsPlayed++;
+        }
+        void ResetRunAudio() { resultSoundDone = false; lastTickSecond = -1; if (sfx) sfx.Stop(); if (weather) weather.Duck = 1f; }
+
         // Incident 4: everyone held by a general stop; the player must give a new command within 5 s (arcade failure otherwise).
         public void StartInactionDrill()
         {
@@ -345,6 +381,9 @@ namespace TrafficDemo
             foreach (var v in sim.Vehicles.ToList()) if (v.Phase == VehiclePhase.Approaching && v.S < sim.StopLineS - 30f) sim.Vehicles.Remove(v);
             ctl.Apply(Order.Of(l == TutorialController.Lesson.Whistle || l == TutorialController.Lesson.PointBeckon ? OrderKind.GeneralStop : OrderKind.Normal, "tutorial"), sim.Time, sim);
             tutorialSpawnAt = sim.Time + 0.5; tutorialNormalAt = -1; ghostT = 0;
+            GuidedTarget = null; guidedStopAt = -1; Tutorial.TargetActive = false;
+            if (l == TutorialController.Lesson.DistractedGuided || l == TutorialController.Lesson.AmbulanceGuided)
+                foreach (var v in sim.Vehicles.ToList()) if (v.Phase == VehiclePhase.Approaching) sim.Vehicles.Remove(v);   // an empty scene: only the guided target matters
         }
 
         void TickTutorial()
@@ -359,6 +398,7 @@ namespace TrafficDemo
                 if (lesson != TutorialController.Lesson.Whistle && lesson != TutorialController.Lesson.PointBeckon)
                     ctl.Apply(Order.Of(OrderKind.Normal, "tutorial"), t, sim);
             }
+            if (lesson == TutorialController.Lesson.DistractedGuided || lesson == TutorialController.Lesson.AmbulanceGuided) { TickGuidedLesson(lesson, t); return; }
             if (t < tutorialSpawnAt) return;
             int approaching = sim.Vehicles.Count(v => v.Phase == VehiclePhase.Approaching);
             bool anyDistracted = sim.Vehicles.Any(v => v.Distracted && v.Phase == VehiclePhase.Approaching);
@@ -375,6 +415,54 @@ namespace TrafficDemo
                     if (approaching < 5 && sim.HasRoomToSpawn(a, VehicleProfile.Car(4.5f))) { var c = runner.PickCar(new System.Random((int)(t * 10))); sim.Spawn(a, VehicleProfile.Car(c.length), c.model, 0f); }
                     tutorialSpawnAt = t + (lesson == TutorialController.Lesson.PalmStop ? 2.5 : 3.5); break;
             }
+        }
+
+        // Guided lessons (Update 5): the target appears on the road behind the officer, so they must turn to find it (arrows guide them).
+        //  distracted: a phone driver is released under the normal order, then a general stop is given that it misses; whistling wakes it.
+        //  ambulance: its road is held by a directional stop while cross traffic drives; the officer stops the others and gives it priority
+        //             (a body quarter turn, or general stop + point + beckon). Done once it has safely crossed.
+        void TickGuidedLesson(TutorialController.Lesson lesson, double t)
+        {
+            var sim = runner.Sim; var ctl = runner.Control;
+            bool alive = GuidedTarget != null && sim.Vehicles.Contains(GuidedTarget);
+            if (lesson == TutorialController.Lesson.DistractedGuided)
+            {
+                if ((!alive || GuidedTarget.Phase != VehiclePhase.Approaching || !GuidedTarget.Distracted) && t >= tutorialSpawnAt)
+                {   // first car, or it got through without a whistle: send another
+                    ctl.Apply(Order.Of(OrderKind.Normal, "tutorial"), t, sim);
+                    var a = RoadBehindHead();
+                    if (sim.HasRoomToSpawn(a, VehicleProfile.Car(4.5f))) { GuidedTarget = sim.Spawn(a, VehicleProfile.Car(runner.modelLengths[0]), 0, 0f, -1f, true); guidedStopAt = t + 1.0; }
+                    tutorialSpawnAt = t + 3.0;
+                }
+                if (guidedStopAt > 0 && t >= guidedStopAt) { guidedStopAt = -1; ctl.Apply(Order.Of(OrderKind.GeneralStop, "tutorial"), t, sim); }   // the order it misses
+                Tutorial.TargetActive = GuidedTarget != null && sim.Vehicles.Contains(GuidedTarget) && GuidedTarget.RunningStop && GuidedTarget.Phase == VehiclePhase.Approaching;
+                return;
+            }
+            // ambulance
+            if (GuidedTarget != null && GuidedTarget.Phase == VehiclePhase.Cleared) { Tutorial.TargetActive = false; Tutorial.ObjectiveReached(); return; }   // safely across
+            if (!alive && t >= tutorialSpawnAt)
+            {
+                var a = RoadBehindHead();
+                ctl.Apply(Order.Of(OrderKind.Directional, "tutorial", Compass.AxisOf(a)), t, sim);   // the ambulance's road is held, the cross roads drive
+                if (sim.HasRoomToSpawn(a, VehicleProfile.Car(6f))) GuidedTarget = sim.Spawn(a, VehicleProfile.FromClass(RI.VehicleClass.Ambulance, 0.5), -1, 0f, -1f);
+                tutorialSpawnAt = t + 3.0;
+            }
+            Tutorial.TargetActive = alive;
+            // steady cross traffic so "stop the other vehicles" means something
+            if (alive && t >= guidedStopAt)
+            {
+                var cross = Compass.AxisOf(GuidedTarget.From) == Axis.NorthSouth ? new[] { Approach.East, Approach.West } : new[] { Approach.North, Approach.South };
+                var c = cross[UnityEngine.Random.Range(0, 2)];
+                if (sim.Vehicles.Count(v => v.From == c && v.Phase == VehiclePhase.Approaching) < 2 && sim.HasRoomToSpawn(c, VehicleProfile.Car(4.5f)))
+                { var car = runner.PickCar(new System.Random((int)(t * 10))); sim.Spawn(c, VehicleProfile.Car(car.length), car.model, 0f); }
+                guidedStopAt = t + 2.5;
+            }
+        }
+        Approach RoadBehindHead()
+        {   // the road whose direction is furthest from where the officer looks
+            float yaw = HeadYaw(); Approach best = Approach.South; float worst = -1f;
+            foreach (Approach a in Enum.GetValues(typeof(Approach))) { float d = Mathf.Abs(Mathf.DeltaAngle(yaw, Compass.YawOf(Compass.FromDir(a)))); if (d > worst) { worst = d; best = a; } }
+            return best;
         }
 
         // Ghost officer: loops the current lesson's gesture with the same synthetic skeleton the tests use.
@@ -401,6 +489,8 @@ namespace TrafficDemo
                     if (c < 1.8f) g.Right = SynthArm.Point; else if (c < 3.2f) { g.Right = SynthArm.Beckon; g.BeckonTravel = Vector3.back; g.BeckonStart = ghostT - (c - 1.8f); }
                     break;
                 case TutorialController.Lesson.PalmStop: if (on) g.Right = SynthArm.Palm; break;
+                case TutorialController.Lesson.DistractedGuided: if (on) g.Right = SynthArm.Whistle; break;
+                case TutorialController.Lesson.AmbulanceGuided: if (on) g.Right = SynthArm.Up; break;
             }
             // Ghost stands 3 m in front of the officer, facing them (mirror image).
             var cam = HeadPose(out var headPos, out var headRot);
@@ -451,6 +541,12 @@ namespace TrafficDemo
             }
             if (mist) mist.Pause(State == GameState.Paused || (weather && weather.Paused));
             if (State == GameState.Playing && Mode == GameMode.Tutorial) TickTutorial();
+            if (State == GameState.Playing && Mode == GameMode.Timed)
+            {   // one tick per second in the last 10 s (pause holds the count; resume does not repeat a second)
+                int sec = Mathf.CeilToInt((float)Session.TimeLeft - 1e-4f);
+                if (sec >= 1 && sec <= 10 && sec != lastTickSecond) { lastTickSecond = sec; if (PlaySfx(tickClip, tickVolume)) TicksPlayed++; }
+            }
+            if (weather) weather.Duck = State == GameState.Results ? resultAmbienceLevel : 1f;
             HandleKeys();
             HandleInteraction();
             if (Time.unscaledTimeAsDouble >= nextHud) { nextHud = Time.unscaledTimeAsDouble + 0.1; RefreshHud(false); }
@@ -468,6 +564,9 @@ namespace TrafficDemo
             }
             if (overlay && overlay.enabled && f != null && g != null) overlay.Show(f, g);
             TickGhost(Time.deltaTime);
+            HeadPose(out var headP, out var headR);
+            if (Timer) { if (Mode == GameMode.Timed && State == GameState.Playing) Timer.Show(Session.TimeLeft, headP, headR, Time.unscaledDeltaTime); else Timer.Hide(); }
+            UpdateGuide(headP, headR);
             if (runner.spectatorCamera && runner.rigCamera) runner.spectatorCamera.backgroundColor = runner.rigCamera.backgroundColor; // the weather's sky in both views
             if (dim && dim.activeSelf) { HeadPose(out var dp, out _); dim.transform.position = dp; dimMat.color = new Color(0.02f, 0f, 0f, 0.82f * WastedFade + 0.1f); }
             // floating countdown above the training ambulance (same clock as the HUD)
@@ -482,6 +581,19 @@ namespace TrafficDemo
                 bool eyes = spec.current == SpectatorView.View.Eyes;
                 int mask = cam.cullingMask; mask |= 1 << (eyes ? LayerFP : LayerTP); mask &= ~(1 << (eyes ? LayerTP : LayerFP)); cam.cullingMask = mask;
             }
+        }
+
+        // Tutorial guidance arrows: only in the guided tutorial lessons, never in Endless, Timer or Incident Training.
+        void UpdateGuide(Vector3 headPos, Quaternion headRot)
+        {
+            if (!Guide) return;
+            var v = GuidedTarget;
+            bool on = Mode == GameMode.Tutorial && State == GameState.Playing && Tutorial.Guided && !Tutorial.Complete && Tutorial.TargetActive && v != null && runner.Sim.Vehicles.Contains(v);
+            if (!on) { Guide.Hide(); return; }
+            var sim = runner.Sim;
+            Guide.Show(v.Id, () => sim.Vehicles.Contains(v) ? sim.CenterPosition(v) : (Vector3?)null, () => v.Emergency ? 2.8f : 1.6f,
+                icons ? icons.Get(v.Emergency ? "a_ambulance" : "i_whistle") : null, () => Loc.T(Tutorial.HintKey));
+            Guide.Tick(headPos, headRot, Time.unscaledDeltaTime);
         }
 
         bool HeadPose(out Vector3 pos, out Quaternion rot)
@@ -668,7 +780,7 @@ namespace TrafficDemo
                     menu.Label(() => Loc.T(s.Won ? "res_victory" : "res_gameover"), 0.05f, 1f, 0.0f);
                     // the expansion's debrief: what happened, what the player did wrong and how to prevent it (EN / FR / NL)
                     if (debrief) menu.Label(() => RI.Debrief.Title(s.EndCause, Loc.Kit), 0.045f, 1f, 0.01f);
-                    if (Mode != GameMode.Training && Loc.Has(s.EndKey)) menu.Label(() => Loc.T(s.EndKey, s.EndKey.StartsWith("end_collision") || s.EndKey == "end_distracted" || s.EndKey == "end_early_release" ? s.EndDetail : Loc.Road(s.EndDetail)), 0.032f, 0.75f, 0.01f);
+                    if (Mode != GameMode.Training && Loc.Has(s.EndKey)) menu.Label(() => Loc.T(s.EndKey, s.EndKey.StartsWith("end_collision") || s.EndKey == "end_distracted" || s.EndKey == "end_early_release" ? s.EndDetail : Loc.Road(s.EndDetail, false)), 0.032f, 0.75f, 0.01f);
                     if (debrief) menu.Label(() => Wrap(RI.Debrief.Advice(s.EndCause, Loc.Kit), 56), 0.028f, 0.95f, 0.02f);
                     menu.Label(() => Loc.T("res_elapsed", s.Elapsed) + (s.EndVehicles != "" ? "   ·   " + Loc.T("res_vehicles", s.EndVehicles) : "") + "   ·   " + Loc.T("res_weather", RI.Debrief.WeatherName(CurrentWeather, Loc.Kit)), 0.026f, 0.7f, 0.02f);
                     if (s.Scored) { menu.Label(() => Loc.T("res_score", s.Score), 0.06f, 1f, 0.0f); menu.Label(() => Loc.T("res_stats", s.Cleared, s.Trucks, s.Elapsed), 0.028f, 0.7f, 0.02f); }
@@ -734,7 +846,7 @@ namespace TrafficDemo
             hud.transform.SetPositionAndRotation(pos, Quaternion.LookRotation(pos - hp));
             var s = Session;
             sMode = Loc.T(Live ? "input_live" : "input_rehearsal");
-            sScore = Mode == GameMode.Timed ? $"{s.Score}   <size=56><color=#FFC61E>{Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}</color></size>"
+            sScore = Mode == GameMode.Timed ? $"{s.Score}   <size=56><color=#FFC61E>{TimerDisplay.Format(s.TimeLeft)}</color></size>"
                           : Mode == GameMode.Endless ? $"{s.Score}   <size=56><color=#FFC61E>{(int)s.Elapsed / 60}:{(int)s.Elapsed % 60:00}</color></size>"
                           : Mode == GameMode.Training ? $"<size=44>{Loc.T(ExerciseKey())}</size>"
                           : $"<size=48>{s.Cleared} {Loc.T("hud_cleared")}</size>";
@@ -895,6 +1007,7 @@ namespace TrafficDemo
         {
             if (wastedRoutine != null) { StopCoroutine(wastedRoutine); wastedRoutine = null; }
             if (runner) runner.StopCharge(); ShowDim(false); WastedShown = false; WastedFade = 0f;
+            ResetRunAudio();   // every new run, restart and return to menu
         }
 
         // The one warning shown in the headset HUD and on the jury screen: emergency clock > session warnings > distracted approach.
@@ -929,8 +1042,8 @@ namespace TrafficDemo
         public string TutorialText()
         {
             if (Tutorial.Complete) return Loc.T("tut_done");
-            string dots = ""; for (int i = 0; i < TutorialController.RepsNeeded; i++) dots += i < Tutorial.Reps ? "● " : "○ ";
-            return $"{Loc.T("tut_lesson", Tutorial.LessonNumber)}   {dots.Trim()}  {Loc.T("tut_reps", Tutorial.Reps)}\n{Wrap(Loc.T(Tutorial.HintKey), 44)}";
+            string dots = ""; for (int i = 0; i < Tutorial.RepsNeededNow; i++) dots += i < Tutorial.Reps ? "● " : "○ ";
+            return $"{Loc.T("tut_lesson", Tutorial.LessonNumber)}   {dots.Trim()}  {Loc.T("tut_reps", Tutorial.Reps, Tutorial.RepsNeededNow)}\n{Wrap(Loc.T(Tutorial.HintKey), 44)}";
         }
 
         // ---------------- spectator overlay (jury screen) ----------------
@@ -968,7 +1081,7 @@ namespace TrafficDemo
             {
                 var r = new Rect(W * 0.5f - 230 * k, m + 92 * k, 460 * k, 64 * k); Fill(r, new Color(0.04f, 0.04f, 0.05f, 0.85f));
                 var s = Session;
-                string main = Mode == GameMode.Timed ? $"{s.Score}    {Mathf.CeilToInt((float)s.TimeLeft) / 60}:{Mathf.CeilToInt((float)s.TimeLeft) % 60:00}" : Mode == GameMode.Endless ? $"{s.Score}    {s.Elapsed:0} s" : Mode == GameMode.Training ? Loc.T(ExerciseKey()) : $"{s.Cleared}";
+                string main = Mode == GameMode.Timed ? $"{s.Score}    {TimerDisplay.Format(s.TimeLeft)}" : Mode == GameMode.Endless ? $"{s.Score}    {s.Elapsed:0} s" : Mode == GameMode.Training ? Loc.T(ExerciseKey()) : $"{s.Cleared}";
                 GUI.Label(new Rect(r.x, r.y + 2 * k, r.width, 40 * k), main, sBig);
                 GUI.Label(new Rect(r.x, r.y + 40 * k, r.width, 20 * k), $"<color=#9a9a9a>{Loc.T(ModeKey())}{(Mode == GameMode.Timed ? " · " + Loc.T("menu_" + Diff.ToString().ToLower()) : "")}  ·  {Loc.T("hud_score")} / {(Mode == GameMode.Timed ? Loc.T("hud_time") : Loc.T("hud_cleared"))}</color>", sSmall);
                 string warn = State == GameState.Playing ? CurrentWarning() : "";
